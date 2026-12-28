@@ -692,7 +692,7 @@ app.post('/api/plaid/link-token', requireAuth, requireOwner, async (req, res) =>
     const { connectionId, mode } = req.body || {};
     const requestPayload = {
       user: { client_user_id: req.workspaceOwnerId },
-      client_name: 'Meridian Personal Finance',
+      client_name: 'Sampat Personal Finance',
       country_codes: [CountryCode.Us],
       language: 'en',
       ...(PLAID_WEBHOOK_URL ? { webhook: PLAID_WEBHOOK_URL } : {}),
@@ -1066,7 +1066,7 @@ app.get('/api/export', requireAuth, async (req, res) => {
       const snap = await adminDb.collection(col).where('ownerId', '==', uid).get();
       payload[col] = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
     }
-    res.setHeader('Content-Disposition', `attachment; filename="meridian-backup-${new Date().toISOString().slice(0, 10)}.json"`);
+    res.setHeader('Content-Disposition', `attachment; filename="sampat-backup-${new Date().toISOString().slice(0, 10)}.json"`);
     res.json(payload);
   } catch (err) {
     console.error('Export failed:', err.message);
@@ -1084,5 +1084,5 @@ app.get('*', (_req, res) => {
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
 app.listen(PORT, HOST, () => {
-  console.log(`Meridian server running at http://localhost:${PORT}`);
+  console.log(`Sampat server running at http://localhost:${PORT}`);
 });

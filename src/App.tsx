@@ -679,7 +679,7 @@ export function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `meridian-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `sampat-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
     flashStatus('Downloaded JSON backup.');
@@ -693,7 +693,7 @@ export function App() {
       <div className="min-h-screen surface-bg text-fg flex items-center justify-center p-6">
         <div className="text-center space-y-3">
           <div className="w-10 h-10 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-bold text-base flex items-center justify-center mx-auto">
-            M
+            S
           </div>
           <div className="text-xs text-muted">Verifying secure session...</div>
         </div>
@@ -711,10 +711,10 @@ export function App() {
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-[var(--primary)] text-[var(--primary-fg)] font-bold text-base">
-                M
+                S
               </div>
               <div>
-                <h1 className="text-lg font-bold leading-tight">Meridian</h1>
+                <h1 className="text-lg font-bold leading-tight">Sampat</h1>
                 <p className="text-xs text-muted">Private Wealth &amp; Cash Flow</p>
               </div>
             </div>
@@ -788,7 +788,7 @@ export function App() {
             <h1 className="text-lg font-bold">Access Restricted</h1>
             <p className="text-xs text-muted leading-relaxed">
               <strong className="text-fg">{user.email}</strong> does not have permission to view
-              this Meridian workspace. Ask the workspace owner to add your Google email under{' '}
+              this Sampat workspace. Ask the workspace owner to add your Google email under{' '}
               <strong>Shared Access</strong>.
             </p>
           </div>
@@ -829,10 +829,10 @@ export function App() {
           <div className="px-2 flex items-center justify-between">
             <div className="flex items-center gap-2.5">
               <div className="w-8 h-8 rounded-lg flex items-center justify-center bg-[var(--primary)] text-[var(--primary-fg)] font-bold text-sm">
-                M
+                S
               </div>
               <div>
-                <div className="font-semibold text-sm leading-tight">Meridian</div>
+                <div className="font-semibold text-sm leading-tight">Sampat</div>
                 <div className="text-xs text-muted">
                   {isOwner
                     ? 'Personal Wealth'
@@ -944,9 +944,9 @@ export function App() {
         <div className="flex items-center justify-between px-4 py-2.5">
           <div className="flex items-center gap-2">
             <div className="w-7 h-7 rounded-lg flex items-center justify-center bg-[var(--primary)] text-[var(--primary-fg)] font-bold text-xs">
-              M
+              S
             </div>
-            <span className="font-semibold text-sm">Meridian</span>
+            <span className="font-semibold text-sm">Sampat</span>
           </div>
           <div className="flex items-center gap-1.5">
             {isOwner && (
@@ -1033,7 +1033,7 @@ export function App() {
           <div className="surface-card border rounded-2xl p-6 text-center space-y-4">
             <div className="space-y-1">
               <h2 className="text-lg font-bold">
-                Welcome to Meridian, {user.displayName?.split(' ')[0] || 'there'}
+                Welcome to Sampat, {user.displayName?.split(' ')[0] || 'there'}
               </h2>
               <p className="text-xs text-muted max-w-md mx-auto">
                 Your personal workspace is empty and ready. Link your banks, add manual accounts, or

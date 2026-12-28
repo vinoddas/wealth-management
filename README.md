@@ -1,4 +1,4 @@
-# Meridian — Personal Wealth & Cash Flow
+# Sampat — Personal Wealth & Cash Flow
 
 A personalized financial dashboard inspired by Monarch and Empower for tracking net worth, cash flow, monthly budgets, connected bank & brokerage accounts, and household-shared transactions.
 

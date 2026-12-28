@@ -704,7 +704,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               onMouseLeave={() => setHoverIdx(null)}
             >
               <defs>
-                <linearGradient id="meridianNwGrad" x1="0" y1="0" x2="0" y2="1">
+                <linearGradient id="sampatNwGrad" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="0%" stopColor="var(--primary)" stopOpacity="0.28" />
                   <stop offset="100%" stopColor="var(--primary)" stopOpacity="0.01" />
                 </linearGradient>
@@ -731,7 +731,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   </text>
                 </g>
               ))}
-              <path d={areaPath} fill="url(#meridianNwGrad)" />
+              <path d={areaPath} fill="url(#sampatNwGrad)" />
               <path
                 d={linePath}
                 fill="none"
@@ -793,7 +793,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             <Calendar className="w-6 h-6 text-muted mx-auto" />
             <div className="text-sm font-semibold">No snapshots recorded for {selectedYear}</div>
             <p className="text-xs text-muted max-w-md mx-auto">
-              Meridian tracks daily snapshots automatically from the day you connect accounts. Add
+              Sampat tracks daily snapshots automatically from the day you connect accounts. Add
               a past month-end or year-end snapshot for {selectedYear} to view its chart and
               year-over-year growth.
             </p>
