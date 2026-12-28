@@ -357,34 +357,46 @@ async function runPlaidConnectionSync(ownerId, connectionDoc, { forceRefresh = f
   const rules = rulesSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
 
   // 2. Cursor-based /transactions/sync (gracefully skipped on investment-only institutions like Vanguard)
-  let cursor = conn.syncCursor || '';
-  let hasMore = true;
+  const initialCursor = conn.syncCursor || '';
+  let cursor = initialCursor;
   const added = [];
   const modified = [];
   const removed = [];
   const accountsByExternalId = new Map();
 
-  try {
-    while (hasMore) {
-      const resp = await plaid.transactionsSync({
-        access_token: accessToken,
-        cursor: cursor || undefined,
-        count: 250,
-      });
-      const data = resp.data;
-      for (const acc of data.accounts || []) {
-        accountsByExternalId.set(acc.account_id, acc);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let hasMore = true;
+    try {
+      while (hasMore) {
+        const resp = await plaid.transactionsSync({
+          access_token: accessToken,
+          cursor: cursor || undefined,
+          count: 250,
+        });
+        const data = resp.data;
+        for (const acc of data.accounts || []) {
+          accountsByExternalId.set(acc.account_id, acc);
+        }
+        added.push(...(data.added || []));
+        modified.push(...(data.modified || []));
+        removed.push(...(data.removed || []));
+        hasMore = Boolean(data.has_more);
+        cursor = data.next_cursor || cursor;
       }
-      added.push(...(data.added || []));
-      modified.push(...(data.modified || []));
-      removed.push(...(data.removed || []));
-      hasMore = Boolean(data.has_more);
-      cursor = data.next_cursor || cursor;
+      break;
+    } catch (err) {
+      const code = err.response?.data?.error_code;
+      if (code === 'ITEM_LOGIN_REQUIRED') throw err;
+      if (code === 'TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION' && attempt < 2) {
+        cursor = initialCursor;
+        added.length = 0;
+        modified.length = 0;
+        removed.length = 0;
+        continue;
+      }
+      console.warn('Plaid transactionsSync skipped/warning:', code || err.message);
+      break;
     }
-  } catch (err) {
-    const code = err.response?.data?.error_code;
-    if (code === 'ITEM_LOGIN_REQUIRED') throw err;
-    console.warn('Plaid transactionsSync skipped/warning:', code || err.message);
   }
 
   // 2b. Pull investment account balances via /investments/holdings/get (also activates consented Investments on Update Mode Items like Robinhood)
@@ -1498,10 +1510,12 @@ app.post('/api/plaid/link-token', requireAuth, requireOwner, async (req, res) =>
       // Dedicated Brokerage / 401(k) / IRA mode (e.g., Vanguard, Schwab, Fidelity)
       requestPayload.products = [Products.Investments];
       requestPayload.optional_products = [Products.Transactions];
+      requestPayload.transactions = { days_requested: 730 };
     } else {
       // Default Bank + Cards + Investments when supported (e.g., Chase, Robinhood)
       requestPayload.products = [Products.Transactions];
       requestPayload.optional_products = [Products.Investments];
+      requestPayload.transactions = { days_requested: 730 };
     }
 
     let resp;
@@ -1512,6 +1526,13 @@ app.post('/api/plaid/link-token', requireAuth, requireOwner, async (req, res) =>
       const errMsg = String(firstErr.response?.data?.error_message || '').toLowerCase();
       if (errCode === 'INVALID_FIELD' && errMsg.includes('redirect_uri') && requestPayload.redirect_uri) {
         delete requestPayload.redirect_uri;
+        resp = await plaid.linkTokenCreate(requestPayload);
+      } else if (
+        errCode === 'INVALID_FIELD' &&
+        (errMsg.includes('days_requested') || errMsg.includes('transactions')) &&
+        requestPayload.transactions
+      ) {
+        delete requestPayload.transactions;
         resp = await plaid.linkTokenCreate(requestPayload);
       } else if (
         (errCode === 'INVALID_FIELD' || errCode === 'INVALID_PRODUCT') &&
@@ -1728,7 +1749,10 @@ app.post('/api/plaid/webhook', async (req, res) => {
     }
 
     if (
-      (webhook_type === 'TRANSACTIONS' && webhook_code === 'SYNC_UPDATES_AVAILABLE') ||
+      (webhook_type === 'TRANSACTIONS' &&
+        (webhook_code === 'SYNC_UPDATES_AVAILABLE' ||
+          webhook_code === 'HISTORICAL_UPDATE' ||
+          webhook_code === 'INITIAL_UPDATE')) ||
       (webhook_type === 'HOLDINGS' && webhook_code === 'DEFAULT_UPDATE') ||
       (webhook_type === 'ITEM' && webhook_code === 'NEW_ACCOUNTS_AVAILABLE')
     ) {
