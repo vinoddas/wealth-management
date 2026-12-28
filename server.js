@@ -75,23 +75,34 @@ function decryptSecret(payload) {
 }
 
 // ============================================================================
-// Plaid Client Factory (BankSyncProvider Adapter)
+// Plaid Client Factory (Per-Workspace BYOK + Primary Owner Server Fallback)
 // ============================================================================
 const PLAID_ENV = (process.env.PLAID_ENV || 'sandbox').toLowerCase();
 const PLAID_CLIENT_ID = process.env.PLAID_CLIENT_ID || '';
 const PLAID_SECRET = process.env.PLAID_SECRET || '';
 const PLAID_WEBHOOK_URL = process.env.PLAID_WEBHOOK_URL || '';
 const PLAID_REDIRECT_URI = process.env.PLAID_REDIRECT_URI || '';
+const APP_PUBLIC_URL = (process.env.APP_PUBLIC_URL || 'https://sampat.cloud.run').replace(/\/+$/, '');
+const PRIMARY_OWNER_EMAIL = ALLOWED_USER_EMAIL || 'vinod.krishnan@gmail.com';
+const EMAIL_REGEX = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/;
 
-function isPlaidConfigured() {
+function isServerDefaultPlaidConfigured() {
   return Boolean(PLAID_CLIENT_ID && PLAID_SECRET && process.env.TOKEN_ENCRYPTION_KEY);
 }
 
-function getPlaidClient() {
+function maskClientId(clientId) {
+  const s = String(clientId || '').trim();
+  if (!s) return '';
+  if (s.length <= 8) return `${s.slice(0, 2)}••••${s.slice(-2)}`;
+  return `${s.slice(0, 4)}••••••••${s.slice(-4)}`;
+}
+
+function createPlaidClient({ env, clientId, secret }) {
+  const normalizedEnv = String(env || 'production').toLowerCase();
   const basePath =
-    PLAID_ENV === 'production'
+    normalizedEnv === 'production'
       ? PlaidEnvironments.production
-      : PLAID_ENV === 'development'
+      : normalizedEnv === 'development'
         ? PlaidEnvironments.development
         : PlaidEnvironments.sandbox;
 
@@ -99,15 +110,95 @@ function getPlaidClient() {
     basePath,
     baseOptions: {
       headers: {
-        'PLAID-CLIENT-ID': PLAID_CLIENT_ID,
-        'PLAID-SECRET': PLAID_SECRET,
+        'PLAID-CLIENT-ID': clientId,
+        'PLAID-SECRET': secret,
       },
     },
   });
   return new PlaidApi(configuration);
 }
 
-// Map Plaid account types into Meridian's Stage 1 account groups
+/**
+ * Resolve Plaid credentials strictly for the given workspace ownerId.
+ * - Checks server-only /userPlaidConfigs/{ownerId} first (encrypted BYOK keys).
+ * - Falls back to server Cloud Secret Manager keys ONLY for PRIMARY_OWNER_EMAIL's workspace.
+ * - Other workspace owners NEVER inherit or use the admin's Plaid quota.
+ */
+async function getPlaidConfigForWorkspace(ownerId) {
+  if (!ownerId) {
+    return {
+      configured: false,
+      source: 'none',
+      env: 'production',
+      clientId: '',
+      secret: '',
+      maskedClientId: '',
+      redirectUriConfigured: false,
+      verifiedAt: null,
+      updatedAt: null,
+    };
+  }
+
+  const byokDoc = await adminDb.collection('userPlaidConfigs').doc(ownerId).get();
+  if (byokDoc.exists && process.env.TOKEN_ENCRYPTION_KEY) {
+    const data = byokDoc.data() || {};
+    if (data.plaidClientId && data.encryptedPlaidSecret) {
+      return {
+        configured: true,
+        source: 'byok',
+        env: String(data.plaidEnv || 'production').toLowerCase(),
+        clientId: String(data.plaidClientId),
+        secret: decryptSecret(data.encryptedPlaidSecret),
+        maskedClientId: maskClientId(data.plaidClientId),
+        redirectUriConfigured: data.redirectUriConfigured !== false,
+        verifiedAt: data.verifiedAt || null,
+        updatedAt: data.updatedAt || null,
+      };
+    }
+  }
+
+  // Fallback to server environment Plaid keys ONLY for the primary platform owner's workspace
+  if (isServerDefaultPlaidConfigured()) {
+    const wsDoc = await adminDb.collection('workspaces').doc(ownerId).get();
+    const wsOwnerEmail = (wsDoc.exists ? wsDoc.data()?.ownerEmail || '' : '').trim().toLowerCase();
+    if (wsOwnerEmail === PRIMARY_OWNER_EMAIL) {
+      return {
+        configured: true,
+        source: 'server_default',
+        env: PLAID_ENV,
+        clientId: PLAID_CLIENT_ID,
+        secret: PLAID_SECRET,
+        maskedClientId: maskClientId(PLAID_CLIENT_ID),
+        redirectUriConfigured: Boolean(PLAID_REDIRECT_URI),
+        verifiedAt: null,
+        updatedAt: null,
+      };
+    }
+  }
+
+  return {
+    configured: false,
+    source: 'none',
+    env: 'production',
+    clientId: '',
+    secret: '',
+    maskedClientId: '',
+    redirectUriConfigured: false,
+    verifiedAt: null,
+    updatedAt: null,
+  };
+}
+
+async function getPlaidClientForWorkspace(ownerId) {
+  const config = await getPlaidConfigForWorkspace(ownerId);
+  if (!config.configured) return null;
+  return {
+    plaid: createPlaidClient(config),
+    config,
+  };
+}
+
+// Map Plaid account types into Sampat's Stage 1 account groups
 function mapPlaidAccountGroup(type, subtype) {
   if (type === 'depository') return { group: 'Cash', accountClass: 'asset' };
   if (type === 'investment') return { group: 'Investments', accountClass: 'asset' };
@@ -119,7 +210,7 @@ function mapPlaidAccountGroup(type, subtype) {
   return { group: 'Manual Assets', accountClass: 'asset' };
 }
 
-// Map Plaid personal_finance_category into Meridian category slugs
+// Map Plaid personal_finance_category into Sampat category slugs
 function mapPlaidCategory(pfc) {
   const primary = (pfc?.primary || '').toUpperCase();
   const detailed = (pfc?.detailed || '').toUpperCase();
@@ -177,7 +268,11 @@ async function runPlaidConnectionSync(ownerId, connectionDoc, { forceRefresh = f
   if (!freshConnDoc.exists) {
     return { addedCount: 0, modifiedCount: 0, removedCount: 0, accountsSynced: 0 };
   }
-  const plaid = getPlaidClient();
+  const plaidCtx = await getPlaidClientForWorkspace(ownerId);
+  if (!plaidCtx) {
+    throw new Error('PLAID_NOT_CONFIGURED');
+  }
+  const { plaid } = plaidCtx;
   const conn = freshConnDoc.data();
   const accessToken = decryptSecret(conn.encryptedAccessToken);
   const nowIso = new Date().toISOString();
@@ -489,13 +584,41 @@ async function recordDailySnapshot(ownerId) {
 }
 
 // ============================================================================
-// Express App & Auth Middleware
+// Express App, Platform Allowlist & Auth Middleware
 // ============================================================================
 const app = express();
-app.use(express.json({ limit: '2mb' }));
+app.use(
+  express.json({
+    limit: '2mb',
+    verify: (req, _res, buf) => {
+      req.rawBody = buf.toString('utf8');
+    },
+  })
+);
 
-const PRIMARY_OWNER_EMAIL = ALLOWED_USER_EMAIL || 'vinod.krishnan@gmail.com';
-const EMAIL_REGEX = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/;
+function timingSafeSecretMatch(expected, provided) {
+  const a = Buffer.from(String(expected || ''), 'utf8');
+  const b = Buffer.from(String(provided || ''), 'utf8');
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+async function getApprovedOwnerEmails() {
+  const doc = await adminDb.collection('platformConfig').doc('access').get();
+  const approved = new Set([PRIMARY_OWNER_EMAIL]);
+  if (doc.exists) {
+    const list = Array.isArray(doc.data()?.approvedOwnerEmails)
+      ? doc.data().approvedOwnerEmails
+      : [];
+    for (const raw of list) {
+      const normalized = String(raw || '').trim().toLowerCase();
+      if (normalized && EMAIL_REGEX.test(normalized)) {
+        approved.add(normalized);
+      }
+    }
+  }
+  return approved;
+}
 
 async function verifyBearerToken(req) {
   const header = req.headers.authorization || '';
@@ -506,10 +629,14 @@ async function verifyBearerToken(req) {
 
 async function resolveWorkspaceForUser(decoded) {
   const email = (decoded.email || '').trim().toLowerCase();
-  const verified = decoded.email_verified !== false;
+  const verified = decoded.email_verified === true;
   if (!email || !verified) return null;
 
-  if (email === PRIMARY_OWNER_EMAIL) {
+  const isPlatformAdmin = email === PRIMARY_OWNER_EMAIL;
+  const approvedOwners = await getApprovedOwnerEmails();
+
+  // 1. Platform Admin or Admin-Approved Independent Workspace Owner
+  if (isPlatformAdmin || approvedOwners.has(email)) {
     const wsRef = adminDb.collection('workspaces').doc(decoded.uid);
     const wsDoc = await wsRef.get();
     const nowIso = new Date().toISOString();
@@ -517,21 +644,36 @@ async function resolveWorkspaceForUser(decoded) {
       await wsRef.set({
         ownerId: decoded.uid,
         ownerEmail: email,
+        active: true,
         sharedWithEmails: [],
         editorEmails: [],
+        createdAt: nowIso,
         updatedAt: nowIso,
       });
       return {
         role: 'owner',
+        isPlatformAdmin,
         workspaceOwnerId: decoded.uid,
         ownerEmail: email,
         sharedWithEmails: [],
         editorEmails: [],
       };
     }
-    const d = wsDoc.data();
+    const d = wsDoc.data() || {};
+    if (d.active === false || !d.ownerEmail) {
+      await wsRef.set(
+        {
+          ownerId: decoded.uid,
+          ownerEmail: d.ownerEmail || email,
+          active: true,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+    }
     return {
       role: 'owner',
+      isPlatformAdmin,
       workspaceOwnerId: decoded.uid,
       ownerEmail: d.ownerEmail || email,
       sharedWithEmails: Array.isArray(d.sharedWithEmails) ? d.sharedWithEmails : [],
@@ -539,19 +681,20 @@ async function resolveWorkspaceForUser(decoded) {
     };
   }
 
-  // Check if invited to the owner's workspace
+  // 2. Shared Household Member (invited to an active owner's workspace — never sees BYOK Plaid setup)
   const sharedSnap = await adminDb
     .collection('workspaces')
     .where('sharedWithEmails', 'array-contains', email)
-    .limit(1)
     .get();
-  if (sharedSnap.empty) return null;
-  const wsDoc = sharedSnap.docs[0];
-  const d = wsDoc.data();
+  const activeSharedDoc = sharedSnap.docs.find((doc) => doc.data()?.active !== false);
+  if (!activeSharedDoc) return null;
+
+  const d = activeSharedDoc.data() || {};
   const editors = Array.isArray(d.editorEmails) ? d.editorEmails : [];
   return {
     role: editors.includes(email) ? 'editor' : 'viewer',
-    workspaceOwnerId: wsDoc.id,
+    isPlatformAdmin: false,
+    workspaceOwnerId: activeSharedDoc.id,
     ownerEmail: d.ownerEmail || PRIMARY_OWNER_EMAIL,
     sharedWithEmails: [],
     editorEmails: [],
@@ -571,6 +714,7 @@ async function requireAuth(req, res, next) {
     req.user = decoded;
     req.workspaceOwnerId = ws.workspaceOwnerId;
     req.role = ws.role;
+    req.isPlatformAdmin = Boolean(ws.isPlatformAdmin);
     req.workspace = ws;
     return next();
   } catch (err) {
@@ -585,6 +729,14 @@ function requireOwner(req, res, next) {
   return next();
 }
 
+function requirePlatformAdmin(req, res, next) {
+  const email = (req.user?.email || '').trim().toLowerCase();
+  if (!req.isPlatformAdmin || email !== PRIMARY_OWNER_EMAIL) {
+    return res.status(403).json({ error: 'Platform admin permission is required.' });
+  }
+  return next();
+}
+
 function requireEditor(req, res, next) {
   if (req.role !== 'owner' && req.role !== 'editor') {
     return res.status(403).json({ error: 'Editor permission is required for this action.' });
@@ -593,7 +745,7 @@ function requireEditor(req, res, next) {
 }
 
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', plaidConfigured: isPlaidConfigured(), plaidEnv: PLAID_ENV });
+  res.json({ status: 'ok', plaidConfigured: isServerDefaultPlaidConfigured(), plaidEnv: PLAID_ENV });
 });
 
 // Resolve whether the signed-in Google account is authorized (owner, editor, viewer, or unauthorized)
@@ -614,6 +766,7 @@ app.get('/api/workspace/context', async (req, res) => {
       authorized: true,
       email: (decoded.email || '').toLowerCase(),
       role: ws.role,
+      isPlatformAdmin: Boolean(ws.isPlatformAdmin),
       workspaceOwnerId: ws.workspaceOwnerId,
       ownerEmail: ws.ownerEmail,
       sharedWithEmails: ws.sharedWithEmails,
@@ -631,6 +784,24 @@ app.put('/api/workspace/members', requireAuth, requireOwner, async (req, res) =>
     if (!members || members.length > 10) {
       return res.status(400).json({ error: 'Provide up to 10 valid email entries.' });
     }
+    const myEmail = (req.user.email || '').trim().toLowerCase();
+    const [approvedOwners, allWorkspacesSnap] = await Promise.all([
+      getApprovedOwnerEmails(),
+      adminDb.collection('workspaces').get(),
+    ]);
+
+    const otherSharedEmails = new Set();
+    for (const doc of allWorkspacesSnap.docs) {
+      if (doc.id === req.workspaceOwnerId) continue;
+      const d = doc.data() || {};
+      if (d.active === false) continue;
+      if (Array.isArray(d.sharedWithEmails)) {
+        for (const em of d.sharedWithEmails) {
+          otherSharedEmails.add(String(em || '').trim().toLowerCase());
+        }
+      }
+    }
+
     const sharedSet = new Set();
     const editorSet = new Set();
     for (const entry of members) {
@@ -638,7 +809,17 @@ app.put('/api/workspace/members', requireAuth, requireOwner, async (req, res) =>
       if (!EMAIL_REGEX.test(email) || email.length > 320) {
         return res.status(400).json({ error: `Invalid email address: ${entry?.email || ''}` });
       }
-      if (email === PRIMARY_OWNER_EMAIL) continue;
+      if (email === myEmail) continue;
+      if (approvedOwners.has(email)) {
+        return res.status(400).json({
+          error: `${email} already has an independent Sampat workspace. Remove them from Approved Users first to invite them into your shared household.`,
+        });
+      }
+      if (otherSharedEmails.has(email)) {
+        return res.status(400).json({
+          error: `${email} is already a member of another Sampat household workspace.`,
+        });
+      }
       sharedSet.add(email);
       if (entry?.role === 'editor') {
         editorSet.add(email);
@@ -651,7 +832,8 @@ app.put('/api/workspace/members', requireAuth, requireOwner, async (req, res) =>
     await adminDb.collection('workspaces').doc(req.workspaceOwnerId).set(
       {
         ownerId: req.workspaceOwnerId,
-        ownerEmail: PRIMARY_OWNER_EMAIL,
+        ownerEmail: myEmail,
+        active: true,
         sharedWithEmails,
         editorEmails,
         updatedAt: nowIso,
@@ -666,26 +848,348 @@ app.put('/api/workspace/members', requireAuth, requireOwner, async (req, res) =>
   }
 });
 
-// Return non-sensitive Plaid configuration status & linked institution summaries
-app.get('/api/plaid/status', requireAuth, async (req, res) => {
+// ============================================================================
+// Platform Admin: Approved Independent Workspace Owners (/platformConfig/access)
+// ============================================================================
+async function buildApprovedUsersPayload() {
+  const [accessDoc, wsSnap, plaidCfgSnap, connSnap] = await Promise.all([
+    adminDb.collection('platformConfig').doc('access').get(),
+    adminDb.collection('workspaces').get(),
+    adminDb.collection('userPlaidConfigs').get(),
+    adminDb.collection('plaidConnections').get(),
+  ]);
+
+  const rawList = accessDoc.exists && Array.isArray(accessDoc.data()?.approvedOwnerEmails)
+    ? accessDoc.data().approvedOwnerEmails
+    : [];
+  const uniqueApproved = Array.from(
+    new Set(
+      rawList
+        .map((e) => String(e || '').trim().toLowerCase())
+        .filter((e) => e && EMAIL_REGEX.test(e) && e !== PRIMARY_OWNER_EMAIL)
+    )
+  );
+
+  const wsByEmail = new Map();
+  for (const doc of wsSnap.docs) {
+    const data = doc.data() || {};
+    const email = String(data.ownerEmail || '').trim().toLowerCase();
+    if (email) wsByEmail.set(email, { id: doc.id, ...data });
+  }
+
+  const byokByOwnerId = new Map();
+  for (const doc of plaidCfgSnap.docs) {
+    byokByOwnerId.set(doc.id, doc.data() || {});
+  }
+
+  const connCountByOwnerId = new Map();
+  for (const doc of connSnap.docs) {
+    const oid = doc.data()?.ownerId;
+    if (oid) connCountByOwnerId.set(oid, (connCountByOwnerId.get(oid) || 0) + 1);
+  }
+
+  const allEmails = [PRIMARY_OWNER_EMAIL, ...uniqueApproved];
+  const users = allEmails.map((email) => {
+    const isAdmin = email === PRIMARY_OWNER_EMAIL;
+    const ws = wsByEmail.get(email);
+    const byok = ws ? byokByOwnerId.get(ws.id) : null;
+    const hasByok = Boolean(byok?.plaidClientId && byok?.encryptedPlaidSecret);
+    const hasServerDefault = isAdmin && isServerDefaultPlaidConfigured();
+    const plaidSource = hasByok ? 'byok' : hasServerDefault ? 'server_default' : 'none';
+    const plaidEnv = hasByok
+      ? String(byok.plaidEnv || 'production').toLowerCase()
+      : hasServerDefault
+        ? PLAID_ENV
+        : null;
+    return {
+      email,
+      isAdmin,
+      status: ws ? 'active' : 'invited',
+      plaidConfigured: plaidSource !== 'none',
+      plaidSource,
+      plaidEnv,
+      connectedBanksCount: ws ? connCountByOwnerId.get(ws.id) || 0 : 0,
+      sharedMembersCount: ws && Array.isArray(ws.sharedWithEmails) ? ws.sharedWithEmails.length : 0,
+    };
+  });
+
+  return {
+    adminEmail: PRIMARY_OWNER_EMAIL,
+    appUrl: APP_PUBLIC_URL,
+    users,
+  };
+}
+
+app.get('/api/admin/approved-users', requireAuth, requirePlatformAdmin, async (_req, res) => {
   try {
-    const snap = await adminDb
+    const payload = await buildApprovedUsersPayload();
+    res.json(payload);
+  } catch (err) {
+    console.error('Failed to load approved users:', err.message);
+    res.status(500).json({ error: 'Failed to load approved users.' });
+  }
+});
+
+app.put('/api/admin/approved-users', requireAuth, requirePlatformAdmin, async (req, res) => {
+  try {
+    const emails = Array.isArray(req.body?.emails) ? req.body.emails : null;
+    if (!emails || emails.length > 50) {
+      return res.status(400).json({ error: 'Provide up to 50 valid email addresses.' });
+    }
+
+    // Prevent confusion: do not allow adding someone who is currently in the admin's own Shared Household
+    const adminWsDoc = await adminDb.collection('workspaces').doc(req.workspaceOwnerId).get();
+    const adminSharedSet = new Set(
+      (adminWsDoc.exists && Array.isArray(adminWsDoc.data()?.sharedWithEmails)
+        ? adminWsDoc.data().sharedWithEmails
+        : []
+      ).map((e) => String(e || '').trim().toLowerCase())
+    );
+
+    const nextSet = new Set();
+    for (const raw of emails) {
+      const email = String(raw || '').trim().toLowerCase();
+      if (!EMAIL_REGEX.test(email) || email.length > 320) {
+        return res.status(400).json({ error: `Invalid email address: ${raw || ''}` });
+      }
+      if (email === PRIMARY_OWNER_EMAIL) continue;
+      if (adminSharedSet.has(email)) {
+        return res.status(400).json({
+          error: `${email} is currently in your Shared Household. Remove them from Shared Access first if you want them to have their own independent workspace.`,
+        });
+      }
+      nextSet.add(email);
+    }
+
+    const approvedOwnerEmails = Array.from(nextSet);
+    const nowIso = new Date().toISOString();
+
+    await adminDb.collection('platformConfig').doc('access').set(
+      {
+        adminEmail: PRIMARY_OWNER_EMAIL,
+        approvedOwnerEmails,
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    );
+
+    // Sync workspace active flags so revoking an approved user immediately revokes direct Firestore SDK access too
+    const wsSnap = await adminDb.collection('workspaces').get();
+    const batch = adminDb.batch();
+    let batchCount = 0;
+    for (const doc of wsSnap.docs) {
+      const d = doc.data() || {};
+      const ownerEmail = String(d.ownerEmail || '').trim().toLowerCase();
+      if (!ownerEmail || ownerEmail === PRIMARY_OWNER_EMAIL) continue;
+      const shouldBeActive = nextSet.has(ownerEmail);
+      const currentlyActive = d.active !== false;
+      if (shouldBeActive !== currentlyActive) {
+        batch.set(doc.ref, { active: shouldBeActive, updatedAt: nowIso }, { merge: true });
+        batchCount++;
+      }
+    }
+    if (batchCount > 0) {
+      await batch.commit();
+    }
+
+    const payload = await buildApprovedUsersPayload();
+    res.json({ ok: true, ...payload });
+  } catch (err) {
+    console.error('Failed to update approved users:', err.message);
+    res.status(500).json({ error: 'Failed to update approved users.' });
+  }
+});
+
+// ============================================================================
+// Workspace Owner BYOK Plaid API Configuration (/userPlaidConfigs/{ownerId})
+// Strictly owner-only: Shared Household members NEVER see or modify this.
+// ============================================================================
+app.get('/api/settings/plaid-config', requireAuth, requireOwner, async (req, res) => {
+  try {
+    const [cfg, connSnap] = await Promise.all([
+      getPlaidConfigForWorkspace(req.workspaceOwnerId),
+      adminDb.collection('plaidConnections').where('ownerId', '==', req.workspaceOwnerId).get(),
+    ]);
+    res.json({
+      configured: cfg.configured,
+      source: cfg.source,
+      env: cfg.env,
+      maskedClientId: cfg.maskedClientId,
+      redirectUri: APP_PUBLIC_URL,
+      redirectUriConfigured: cfg.redirectUriConfigured,
+      verifiedAt: cfg.verifiedAt,
+      updatedAt: cfg.updatedAt,
+      connectedBanksCount: connSnap.size,
+      hasServerFallback: req.isPlatformAdmin && isServerDefaultPlaidConfigured(),
+    });
+  } catch (err) {
+    console.error('Failed to read Plaid config:', err.message);
+    res.status(500).json({ error: 'Failed to load Plaid API configuration.' });
+  }
+});
+
+app.put('/api/settings/plaid-config', requireAuth, requireOwner, async (req, res) => {
+  if (!process.env.TOKEN_ENCRYPTION_KEY) {
+    return res.status(503).json({
+      error: 'Server encryption key is not configured. Contact the platform admin.',
+    });
+  }
+
+  const rawEnv = String(req.body?.plaidEnv || 'production').trim().toLowerCase();
+  const plaidEnv = rawEnv === 'sandbox' ? 'sandbox' : rawEnv === 'production' ? 'production' : '';
+  const plaidClientId = String(req.body?.plaidClientId || '').trim();
+  const plaidSecret = String(req.body?.plaidSecret || '').trim();
+
+  if (!plaidEnv) {
+    return res.status(400).json({ error: 'Environment must be either production or sandbox.' });
+  }
+  if (!plaidClientId || plaidClientId.length < 10 || plaidClientId.length > 120 || /\s/.test(plaidClientId)) {
+    return res.status(400).json({ error: 'Enter a valid Plaid Client ID (no spaces).' });
+  }
+  if (!plaidSecret || plaidSecret.length < 10 || plaidSecret.length > 160 || /\s/.test(plaidSecret)) {
+    return res.status(400).json({ error: 'Enter a valid Plaid Secret key (no spaces).' });
+  }
+
+  try {
+    const testPlaid = createPlaidClient({
+      env: plaidEnv,
+      clientId: plaidClientId,
+      secret: plaidSecret,
+    });
+
+    // Live-verify credentials against Plaid before encrypting & saving
+    const baseTestPayload = {
+      user: { client_user_id: req.workspaceOwnerId },
+      client_name: 'Sampat Personal Finance',
+      products: [Products.Transactions],
+      country_codes: [CountryCode.Us],
+      language: 'en',
+    };
+
+    let redirectUriConfigured = true;
+    try {
+      await testPlaid.linkTokenCreate({
+        ...baseTestPayload,
+        redirect_uri: APP_PUBLIC_URL,
+      });
+    } catch (firstErr) {
+      const errData = firstErr.response?.data || {};
+      const errCode = String(errData.error_code || '');
+      const errMsg = String(errData.error_message || '');
+      if (errCode === 'INVALID_FIELD' && errMsg.toLowerCase().includes('redirect_uri')) {
+        // Retry without redirect_uri so users can still verify keys & link non-OAuth banks
+        await testPlaid.linkTokenCreate(baseTestPayload);
+        redirectUriConfigured = false;
+      } else {
+        throw firstErr;
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const myEmail = (req.user.email || '').trim().toLowerCase();
+
+    await adminDb.collection('userPlaidConfigs').doc(req.workspaceOwnerId).set({
+      ownerId: req.workspaceOwnerId,
+      ownerEmail: myEmail,
+      plaidEnv,
+      plaidClientId,
+      encryptedPlaidSecret: encryptSecret(plaidSecret),
+      redirectUriConfigured,
+      verifiedAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    const connSnap = await adminDb
       .collection('plaidConnections')
       .where('ownerId', '==', req.workspaceOwnerId)
       .get();
+
+    res.json({
+      ok: true,
+      configured: true,
+      source: 'byok',
+      env: plaidEnv,
+      maskedClientId: maskClientId(plaidClientId),
+      redirectUri: APP_PUBLIC_URL,
+      redirectUriConfigured,
+      verifiedAt: nowIso,
+      updatedAt: nowIso,
+      connectedBanksCount: connSnap.size,
+      hasServerFallback: req.isPlatformAdmin && isServerDefaultPlaidConfigured(),
+      redirectUriWarning: redirectUriConfigured
+        ? null
+        : `Keys verified! Tip: add ${APP_PUBLIC_URL} under Team Settings → API → Allowed redirect URIs in Plaid Dashboard if you connect OAuth banks (Chase, Bank of America, Capital One), then click Verify & Save again.`,
+    });
+  } catch (err) {
+    const errData = err.response?.data || {};
+    const errCode = errData.error_code || '';
+    const envLabel = plaidEnv === 'production' ? 'Production' : 'Sandbox';
+    console.warn('BYOK Plaid verification failed:', errCode || err.message);
+
+    if (errCode === 'INVALID_API_KEYS' || errCode === 'UNAUTHORIZED') {
+      return res.status(400).json({
+        error: `Plaid rejected these ${envLabel} credentials (${errCode}). Double-check that your Client ID and ${envLabel} Secret match the selected environment.`,
+      });
+    }
+    if (errCode === 'INVALID_PRODUCT') {
+      return res.status(400).json({
+        error: `Your Plaid account does not have Transactions enabled in ${envLabel} yet. Request Limited Production access in the Plaid Dashboard or test with Sandbox first.`,
+      });
+    }
+    return res.status(400).json({
+      error: errData.error_message
+        ? `Plaid verification failed: ${errData.error_message}`
+        : `Could not verify Plaid ${envLabel} credentials. Check your Client ID, Secret, and environment.`,
+    });
+  }
+});
+
+app.delete('/api/settings/plaid-config', requireAuth, requireOwner, async (req, res) => {
+  try {
+    await adminDb.collection('userPlaidConfigs').doc(req.workspaceOwnerId).delete();
+    const [cfg, connSnap] = await Promise.all([
+      getPlaidConfigForWorkspace(req.workspaceOwnerId),
+      adminDb.collection('plaidConnections').where('ownerId', '==', req.workspaceOwnerId).get(),
+    ]);
+    res.json({
+      ok: true,
+      configured: cfg.configured,
+      source: cfg.source,
+      env: cfg.env,
+      maskedClientId: cfg.maskedClientId,
+      redirectUri: APP_PUBLIC_URL,
+      redirectUriConfigured: cfg.redirectUriConfigured,
+      verifiedAt: cfg.verifiedAt,
+      updatedAt: cfg.updatedAt,
+      connectedBanksCount: connSnap.size,
+      hasServerFallback: req.isPlatformAdmin && isServerDefaultPlaidConfigured(),
+    });
+  } catch (err) {
+    console.error('Failed to remove Plaid config:', err.message);
+    res.status(500).json({ error: 'Failed to remove Plaid API keys.' });
+  }
+});
+
+// Return non-sensitive Plaid configuration status & linked institution summaries
+app.get('/api/plaid/status', requireAuth, async (req, res) => {
+  try {
+    const [cfg, snap] = await Promise.all([
+      getPlaidConfigForWorkspace(req.workspaceOwnerId),
+      adminDb.collection('plaidConnections').where('ownerId', '==', req.workspaceOwnerId).get(),
+    ]);
     const connections = snap.docs.map((d) => {
       const data = d.data();
       return {
         id: d.id,
-        itemId: data.itemId,
         institutionName: data.institutionName,
         status: data.status,
         lastSyncedAt: data.lastSyncedAt,
       };
     });
     res.json({
-      configured: isPlaidConfigured(),
-      env: PLAID_ENV,
+      configured: cfg.configured,
+      source: cfg.source,
+      env: cfg.env,
       connections,
     });
   } catch (err) {
@@ -696,22 +1200,30 @@ app.get('/api/plaid/status', requireAuth, async (req, res) => {
 
 // Create a Plaid Link token (Owner-only; supports banks/brokerages OR Update Mode via connectionId)
 app.post('/api/plaid/link-token', requireAuth, requireOwner, async (req, res) => {
-  if (!isPlaidConfigured()) {
-    return res.status(400).json({
-      error: 'Plaid credentials are not configured yet on the server.',
-      setupRequired: true,
-    });
-  }
   try {
-    const plaid = getPlaidClient();
+    const plaidCtx = await getPlaidClientForWorkspace(req.workspaceOwnerId);
+    if (!plaidCtx) {
+      return res.status(400).json({
+        error: 'Set up your personal Plaid API keys under Settings → Plaid API Setup first.',
+        setupRequired: true,
+      });
+    }
+    const { plaid, config } = plaidCtx;
     const { connectionId, mode } = req.body || {};
+    const redirectUri =
+      config.source === 'byok'
+        ? config.redirectUriConfigured
+          ? APP_PUBLIC_URL
+          : ''
+        : PLAID_REDIRECT_URI;
+
     const requestPayload = {
       user: { client_user_id: req.workspaceOwnerId },
       client_name: 'Sampat Personal Finance',
       country_codes: [CountryCode.Us],
       language: 'en',
       ...(PLAID_WEBHOOK_URL ? { webhook: PLAID_WEBHOOK_URL } : {}),
-      ...(PLAID_REDIRECT_URI ? { redirect_uri: PLAID_REDIRECT_URI } : {}),
+      ...(redirectUri ? { redirect_uri: redirectUri } : {}),
     };
 
     if (connectionId) {
@@ -737,8 +1249,11 @@ app.post('/api/plaid/link-token', requireAuth, requireOwner, async (req, res) =>
       resp = await plaid.linkTokenCreate(requestPayload);
     } catch (firstErr) {
       const errCode = firstErr.response?.data?.error_code;
-      // Graceful fallback if an Update Mode item or non-investment plan rejects additional_consented_products / optional_products
-      if (
+      const errMsg = String(firstErr.response?.data?.error_message || '').toLowerCase();
+      if (errCode === 'INVALID_FIELD' && errMsg.includes('redirect_uri') && requestPayload.redirect_uri) {
+        delete requestPayload.redirect_uri;
+        resp = await plaid.linkTokenCreate(requestPayload);
+      } else if (
         (errCode === 'INVALID_FIELD' || errCode === 'INVALID_PRODUCT') &&
         mode !== 'investments'
       ) {
@@ -753,21 +1268,22 @@ app.post('/api/plaid/link-token', requireAuth, requireOwner, async (req, res) =>
     res.json({ link_token: resp.data.link_token, expiration: resp.data.expiration });
   } catch (err) {
     console.error('Plaid linkTokenCreate error:', err.response?.data || err.message);
-    res.status(500).json({ error: 'Failed to initialize Plaid Link token.' });
+    res.status(500).json({ error: 'Failed to initialize Plaid Link token. Check your Plaid API keys in Settings.' });
   }
 });
 
 // Exchange Plaid public_token -> encrypted access_token + initial sync (Owner-only)
 app.post('/api/plaid/exchange', requireAuth, requireOwner, async (req, res) => {
-  if (!isPlaidConfigured()) {
-    return res.status(400).json({ error: 'Plaid credentials are not configured.' });
-  }
   const { public_token, institution_name } = req.body || {};
   if (!public_token) {
     return res.status(400).json({ error: 'public_token is required.' });
   }
   try {
-    const plaid = getPlaidClient();
+    const plaidCtx = await getPlaidClientForWorkspace(req.workspaceOwnerId);
+    if (!plaidCtx) {
+      return res.status(400).json({ error: 'Plaid API keys are not configured for this workspace.' });
+    }
+    const { plaid } = plaidCtx;
     const exchangeResp = await plaid.itemPublicTokenExchange({ public_token });
     const { access_token, item_id } = exchangeResp.data;
     const nowIso = new Date().toISOString();
@@ -795,12 +1311,14 @@ app.post('/api/plaid/exchange', requireAuth, requireOwner, async (req, res) => {
 
 // Trigger on-demand sync for all (or a single) Plaid connection (Owner or Editor)
 app.post('/api/plaid/sync', requireAuth, requireEditor, async (req, res) => {
-  if (!isPlaidConfigured()) {
-    // Still update today's net worth snapshot for manual/CSV users!
-    const snap = await recordDailySnapshot(req.workspaceOwnerId);
-    return res.json({ ok: true, plaidConfigured: false, snapshot: snap });
-  }
   try {
+    const plaidCfg = await getPlaidConfigForWorkspace(req.workspaceOwnerId);
+    if (!plaidCfg.configured) {
+      // Still update today's net worth snapshot for manual/CSV users!
+      const snap = await recordDailySnapshot(req.workspaceOwnerId);
+      return res.json({ ok: true, plaidConfigured: false, snapshot: snap });
+    }
+
     const targetConnId = req.body?.connectionId;
     const forceRefresh = Boolean(req.body?.forceRefresh);
     let docsToSync = [];
@@ -861,12 +1379,61 @@ app.post('/api/plaid/sync', requireAuth, requireEditor, async (req, res) => {
   }
 });
 
+const plaidWebhookJwkCache = new Map();
+
+async function verifyPlaidWebhookJwt(plaid, ownerId, jwtToken, rawBody) {
+  if (!jwtToken || typeof jwtToken !== 'string' || typeof rawBody !== 'string') {
+    return false;
+  }
+  const parts = jwtToken.split('.');
+  if (parts.length !== 3) return false;
+  const [headerB64, payloadB64, sigB64] = parts;
+
+  let header;
+  let payload;
+  try {
+    header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch {
+    return false;
+  }
+
+  if (header?.alg !== 'ES256' || !header?.kid) return false;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload?.iat !== 'number' || Math.abs(nowSec - payload.iat) > 300) {
+    return false;
+  }
+
+  const expectedHash = crypto.createHash('sha256').update(rawBody, 'utf8').digest('hex');
+  if (!timingSafeSecretMatch(expectedHash, payload?.request_body_sha256)) {
+    return false;
+  }
+
+  const cacheKey = `${ownerId}:${header.kid}`;
+  let jwk = plaidWebhookJwkCache.get(cacheKey);
+  if (!jwk) {
+    const keyResp = await plaid.webhookVerificationKeyGet({ key_id: header.kid });
+    jwk = keyResp.data?.key;
+    if (!jwk || jwk.expired_at) return false;
+    plaidWebhookJwkCache.set(cacheKey, jwk);
+  }
+
+  const publicKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+  return crypto.verify(
+    'sha256',
+    Buffer.from(`${headerB64}.${payloadB64}`, 'utf8'),
+    { key: publicKey, dsaEncoding: 'ieee-p1363' },
+    Buffer.from(sigB64, 'base64url')
+  );
+}
+
 // Plaid Webhook receiver (SYNC_UPDATES_AVAILABLE, HOLDINGS, NEW_ACCOUNTS_AVAILABLE, ITEM_LOGIN_REQUIRED)
 app.post('/api/plaid/webhook', async (req, res) => {
   try {
     const { webhook_type, webhook_code, item_id } = req.body || {};
-    if (!item_id || !isPlaidConfigured()) {
-      return res.status(200).json({ received: true });
+    const verificationJwt = req.headers['plaid-verification'];
+    if (!item_id || !verificationJwt) {
+      return res.status(401).json({ error: 'Missing Plaid webhook verification header.' });
     }
     const connSnap = await adminDb
       .collection('plaidConnections')
@@ -878,6 +1445,27 @@ app.post('/api/plaid/webhook', async (req, res) => {
     }
     const connDoc = connSnap.docs[0];
     const ownerId = connDoc.data().ownerId;
+
+    // Skip revoked / inactive workspaces
+    const wsDoc = await adminDb.collection('workspaces').doc(ownerId).get();
+    if (wsDoc.exists && wsDoc.data()?.active === false) {
+      return res.status(200).json({ received: true });
+    }
+
+    const plaidCtx = await getPlaidClientForWorkspace(ownerId);
+    if (!plaidCtx) {
+      return res.status(200).json({ received: true });
+    }
+    const isValidSig = await verifyPlaidWebhookJwt(
+      plaidCtx.plaid,
+      ownerId,
+      String(verificationJwt),
+      req.rawBody || ''
+    );
+    if (!isValidSig) {
+      console.warn('Rejected Plaid webhook with invalid signature for item:', item_id);
+      return res.status(401).json({ error: 'Invalid Plaid webhook signature.' });
+    }
 
     if (
       (webhook_type === 'TRANSACTIONS' && webhook_code === 'SYNC_UPDATES_AVAILABLE') ||
@@ -945,10 +1533,12 @@ app.delete('/api/accounts/:accountId', requireAuth, requireOwner, async (req, re
         const connRef = adminDb.collection('plaidConnections').doc(connectionId);
         const connDoc = await connRef.get();
         if (connDoc.exists && connDoc.data().ownerId === uid) {
-          if (isPlaidConfigured()) {
+          const plaidCtx = await getPlaidClientForWorkspace(uid);
+          if (plaidCtx) {
             try {
-              const plaid = getPlaidClient();
-              await plaid.itemRemove({ access_token: decryptSecret(connDoc.data().encryptedAccessToken) });
+              await plaidCtx.plaid.itemRemove({
+                access_token: decryptSecret(connDoc.data().encryptedAccessToken),
+              });
             } catch (err) {
               console.warn('Plaid itemRemove warning:', err.response?.data?.error_code || err.message);
             }
@@ -971,10 +1561,11 @@ app.delete('/api/accounts/:accountId', requireAuth, requireOwner, async (req, re
 app.post('/api/data/cleanup-orphans', requireAuth, requireOwner, async (req, res) => {
   try {
     const uid = req.workspaceOwnerId;
-    const [accSnap, txSnap, connSnap] = await Promise.all([
+    const [accSnap, txSnap, connSnap, plaidCtx] = await Promise.all([
       adminDb.collection('accounts').where('ownerId', '==', uid).get(),
       adminDb.collection('transactions').where('ownerId', '==', uid).get(),
       adminDb.collection('plaidConnections').where('ownerId', '==', uid).get(),
+      getPlaidClientForWorkspace(uid),
     ]);
 
     const activeAccountIds = new Set(accSnap.docs.map((d) => d.id));
@@ -1004,10 +1595,11 @@ app.post('/api/data/cleanup-orphans', requireAuth, requireOwner, async (req, res
     let deletedConnections = 0;
     for (const cDoc of connSnap.docs) {
       if (!activeConnectionIds.has(cDoc.id)) {
-        if (isPlaidConfigured()) {
+        if (plaidCtx) {
           try {
-            const plaid = getPlaidClient();
-            await plaid.itemRemove({ access_token: decryptSecret(cDoc.data().encryptedAccessToken) });
+            await plaidCtx.plaid.itemRemove({
+              access_token: decryptSecret(cDoc.data().encryptedAccessToken),
+            });
           } catch (err) {
             console.warn('Plaid zombie itemRemove warning:', err.response?.data?.error_code || err.message);
           }
@@ -1032,16 +1624,17 @@ app.post('/api/data/cleanup-orphans', requireAuth, requireOwner, async (req, res
 app.post('/api/data/clear', requireAuth, requireOwner, async (req, res) => {
   try {
     const uid = req.workspaceOwnerId;
-    const connSnap = await adminDb
-      .collection('plaidConnections')
-      .where('ownerId', '==', uid)
-      .get();
+    const [connSnap, plaidCtx] = await Promise.all([
+      adminDb.collection('plaidConnections').where('ownerId', '==', uid).get(),
+      getPlaidClientForWorkspace(uid),
+    ]);
 
     for (const cDoc of connSnap.docs) {
-      if (isPlaidConfigured()) {
+      if (plaidCtx) {
         try {
-          const plaid = getPlaidClient();
-          await plaid.itemRemove({ access_token: decryptSecret(cDoc.data().encryptedAccessToken) });
+          await plaidCtx.plaid.itemRemove({
+            access_token: decryptSecret(cDoc.data().encryptedAccessToken),
+          });
         } catch (err) {
           console.warn('Plaid itemRemove on clear warning:', err.response?.data?.error_code || err.message);
         }
@@ -1065,12 +1658,12 @@ app.post('/api/data/clear', requireAuth, requireOwner, async (req, res) => {
 app.post('/api/cron/daily-snapshot', async (req, res) => {
   const cronSecret = process.env.CRON_SECRET || '';
   const provided = req.headers['x-cron-secret'];
-  if (cronSecret && provided === cronSecret) {
-    const accSnap = await adminDb.collection('accounts').get();
-    const ownerIds = new Set(accSnap.docs.map((d) => d.data().ownerId).filter(Boolean));
+  if (timingSafeSecretMatch(cronSecret, provided)) {
+    const wsSnap = await adminDb.collection('workspaces').get();
     const snapshots = [];
-    for (const uid of ownerIds) {
-      snapshots.push(await recordDailySnapshot(uid));
+    for (const wsDoc of wsSnap.docs) {
+      if (wsDoc.data()?.active === false) continue;
+      snapshots.push(await recordDailySnapshot(wsDoc.id));
     }
     return res.json({ ok: true, count: snapshots.length });
   }
@@ -1254,7 +1847,7 @@ app.post('/api/summaries/monthly/send-test', requireAuth, async (req, res) => {
 app.post('/api/cron/monthly-summary', async (req, res) => {
   const cronSecret = process.env.CRON_SECRET || '';
   const provided = req.headers['x-cron-secret'];
-  if (!cronSecret || provided !== cronSecret) {
+  if (!timingSafeSecretMatch(cronSecret, provided)) {
     return res.status(403).json({ error: 'Forbidden' });
   }
 
@@ -1272,6 +1865,7 @@ app.post('/api/cron/monthly-summary', async (req, res) => {
 
     for (const wsDoc of wsSnap.docs) {
       const wsData = wsDoc.data();
+      if (wsData.active === false) continue;
       const cfg = normalizeSummaryConfig(wsData.monthlySummary);
       if (pt.day < cfg.sendDayOfMonth) continue;
 
@@ -1552,7 +2146,7 @@ app.post('/api/alerts/:alertId/dismiss', requireAuth, async (req, res) => {
 app.post('/api/cron/alerts', async (req, res) => {
   const cronSecret = process.env.CRON_SECRET || '';
   const provided = req.headers['x-cron-secret'];
-  if (!cronSecret || provided !== cronSecret) {
+  if (!timingSafeSecretMatch(cronSecret, provided)) {
     return res.status(403).json({ error: 'Forbidden' });
   }
   try {
@@ -1560,6 +2154,7 @@ app.post('/api/cron/alerts', async (req, res) => {
     let totalCreated = 0;
     let totalEmailed = 0;
     for (const wsDoc of wsSnap.docs) {
+      if (wsDoc.data()?.active === false) continue;
       const resItem = await evaluateWorkspaceAlerts(adminDb, wsDoc.id, {
         fallbackOwnerEmail: PRIMARY_OWNER_EMAIL,
       });

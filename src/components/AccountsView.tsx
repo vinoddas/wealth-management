@@ -21,6 +21,7 @@ interface AccountsViewProps {
   syncing?: boolean;
   onSyncAccounts?: (connectionId?: string) => Promise<void>;
   onOpenShareModal?: () => void;
+  onOpenPlaidSetup?: () => void;
   onConnectPlaid: (connectionId?: string, mode?: 'all' | 'investments') => Promise<void>;
   onAddManualAccount: (input: {
     name: string;
@@ -69,6 +70,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   syncing = false,
   onSyncAccounts,
   onOpenShareModal,
+  onOpenPlaidSetup,
   onConnectPlaid,
   onAddManualAccount,
   onUpdateManualBalance,
@@ -157,7 +159,11 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
 
   async function handlePlaidClick(connectionId?: string, mode: 'all' | 'investments' = 'all') {
     if (!plaidStatus?.configured) {
-      setShowPlaidInfo(true);
+      if (onOpenPlaidSetup) {
+        onOpenPlaidSetup();
+      } else {
+        setShowPlaidInfo(true);
+      }
       return;
     }
     setConnecting(true);
@@ -239,6 +245,29 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Owner-only BYOK Plaid Setup Callout (never shown to shared household members) */}
+      {canManageBanks && plaidStatus && !plaidStatus.configured && onOpenPlaidSetup && (
+        <div className="p-4 rounded-xl border border-[var(--primary)] soft-primary flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="space-y-0.5 min-w-0 flex-1">
+            <div className="font-semibold text-sm text-fg">
+              Connect your own free Plaid API keys to sync live banks
+            </div>
+            <div className="text-muted">
+              Set up your personal Plaid keys in 2 quick steps to use your own 10-bank free quota,
+              or add Manual Accounts / CSV imports right away.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenPlaidSetup}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg font-medium bg-[var(--primary)] text-[var(--primary-fg)] hover:opacity-90 cursor-pointer shrink-0"
+          >
+            <Landmark className="w-3.5 h-3.5" />
+            Set Up Plaid API
+          </button>
+        </div>
+      )}
 
       {/* Plaid Re-Auth Alert */}
       {reauthAccounts.map((a) => (

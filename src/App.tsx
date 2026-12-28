@@ -694,7 +694,16 @@ export function App() {
       body: JSON.stringify({ connectionId, mode }),
     });
     if (!resp.ok) {
-      flashStatus('Unable to start Plaid Link. Verify server Plaid credentials.');
+      const errData = await resp.json().catch(() => ({}));
+      if (errData.setupRequired) {
+        setActiveTab('settings');
+        setTimeout(() => {
+          document.getElementById('settings-plaid-api')?.scrollIntoView({ behavior: 'smooth' });
+        }, 80);
+        flashStatus('Set up your Plaid API keys in Settings first to connect banks.');
+        return;
+      }
+      flashStatus(errData.error || 'Unable to start Plaid Link. Verify your Plaid API credentials.');
       return;
     }
     const { link_token } = await resp.json();
@@ -887,9 +896,9 @@ export function App() {
           <div className="space-y-1.5">
             <h1 className="text-lg font-bold">Access Restricted</h1>
             <p className="text-xs text-muted leading-relaxed">
-              <strong className="text-fg">{user.email}</strong> does not have permission to view
-              this Sampat workspace. Ask the workspace owner to add your Google email under{' '}
-              <strong>Shared Access</strong>.
+              <strong className="text-fg">{user.email}</strong> does not have access to Sampat yet.
+              Ask the admin to approve your Google email for an independent workspace, or ask a
+              workspace owner to invite you under <strong>Shared Access</strong>.
             </p>
           </div>
           <button
@@ -1173,25 +1182,41 @@ export function App() {
                 Welcome to Sampat, {user.displayName?.split(' ')[0] || 'there'}
               </h2>
               <p className="text-xs text-muted max-w-md mx-auto">
-                Your personal workspace is empty and ready. Link your banks, add manual accounts, or
-                load a sample portfolio to test inline editing, budgets, and rules.
+                Your private workspace is empty and ready.{' '}
+                {plaidStatus && !plaidStatus.configured
+                  ? 'Set up your own free Plaid API keys to sync live banks, add manual accounts, or load a sample portfolio.'
+                  : 'Link your banks, add manual accounts, or load a sample portfolio to test inline editing, budgets, and rules.'}
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2.5">
+              {plaidStatus && !plaidStatus.configured ? (
+                <button
+                  onClick={() => {
+                    setActiveTab('settings');
+                    setTimeout(() => {
+                      document.getElementById('settings-plaid-api')?.scrollIntoView({ behavior: 'smooth' });
+                    }, 80);
+                  }}
+                  className="px-4 py-2 rounded-lg text-xs font-medium bg-[var(--primary)] text-[var(--primary-fg)] hover:opacity-90 cursor-pointer"
+                >
+                  Set Up Plaid API (2 Steps)
+                </button>
+              ) : (
+                <button
+                  onClick={() => setActiveTab('accounts')}
+                  className="px-4 py-2 rounded-lg text-xs font-medium bg-[var(--primary)] text-[var(--primary-fg)] hover:opacity-90 cursor-pointer"
+                >
+                  Connect Bank or Add Manual Account
+                </button>
+              )}
               <button
                 onClick={async () => {
                   await seedSamplePortfolio(workspaceOwnerId);
                   flashStatus('Loaded sample portfolio into your workspace.');
                 }}
-                className="px-4 py-2 rounded-lg text-xs font-medium bg-[var(--primary)] text-[var(--primary-fg)] hover:opacity-90 cursor-pointer"
-              >
-                Load Sample Portfolio
-              </button>
-              <button
-                onClick={() => setActiveTab('accounts')}
                 className="px-4 py-2 rounded-lg text-xs font-medium border border-theme surface-bg hover:opacity-90 cursor-pointer"
               >
-                Connect Bank or Add Manual Account
+                Load Sample Portfolio
               </button>
             </div>
           </div>
@@ -1315,6 +1340,16 @@ export function App() {
             syncing={syncing}
             onSyncAccounts={handleSync}
             onOpenShareModal={isOwner ? () => setShowShareModal(true) : undefined}
+            onOpenPlaidSetup={
+              isOwner
+                ? () => {
+                    setActiveTab('settings');
+                    setTimeout(() => {
+                      document.getElementById('settings-plaid-api')?.scrollIntoView({ behavior: 'smooth' });
+                    }, 80);
+                  }
+                : undefined
+            }
             onConnectPlaid={handleConnectPlaid}
             onAddManualAccount={async (input) => {
               const ownerUid = requireEditAccess();
@@ -1377,6 +1412,8 @@ export function App() {
             userEmail={user.email || ''}
             userDisplayName={user.displayName || ''}
             role={role}
+            isPlatformAdmin={Boolean(workspaceCtx.isPlatformAdmin)}
+            plaidConfigured={plaidStatus ? Boolean(plaidStatus.configured) : true}
             ownerEmail={workspaceCtx.ownerEmail || user.email || ''}
             sharedMemberCount={sharedMembers.length}
             lightTheme={lightTheme}
@@ -1388,6 +1425,8 @@ export function App() {
             onOpenSummaryPreview={() => setSummaryModal({ open: true, tab: 'preview' })}
             onOpenAlertsModal={() => setShowAlertsModal(true)}
             onCheckAlertsNow={handleCheckAlertsNow}
+            onGoToAccounts={() => setActiveTab('accounts')}
+            onPlaidConfigChanged={refreshPlaidStatus}
             onExportBackup={handleExportBackup}
             onStatusMessage={flashStatus}
           />

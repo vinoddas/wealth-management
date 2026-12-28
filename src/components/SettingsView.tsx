@@ -19,11 +19,15 @@ import type {
   WorkspaceRole,
 } from '../types';
 import { AlertSettingsCard } from './AlertSettingsCard';
+import { PlaidApiSetupCard } from './PlaidApiSetupCard';
+import { AdminApprovedUsersCard } from './AdminApprovedUsersCard';
 
 interface SettingsViewProps {
   userEmail: string;
   userDisplayName: string;
   role?: WorkspaceRole;
+  isPlatformAdmin?: boolean;
+  plaidConfigured?: boolean;
   ownerEmail: string;
   sharedMemberCount: number;
   lightTheme: boolean;
@@ -35,6 +39,8 @@ interface SettingsViewProps {
   onOpenSummaryPreview: () => void;
   onOpenAlertsModal: () => void;
   onCheckAlertsNow: () => Promise<void>;
+  onGoToAccounts?: () => void;
+  onPlaidConfigChanged?: () => Promise<void> | void;
   onExportBackup: () => void;
   onStatusMessage?: (msg: string) => void;
 }
@@ -86,6 +92,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   userEmail,
   userDisplayName,
   role,
+  isPlatformAdmin = false,
+  plaidConfigured = true,
   ownerEmail,
   sharedMemberCount,
   lightTheme,
@@ -97,6 +105,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onOpenSummaryPreview,
   onOpenAlertsModal,
   onCheckAlertsNow,
+  onGoToAccounts,
+  onPlaidConfigChanged,
   onExportBackup,
   onStatusMessage,
 }) => {
@@ -225,7 +235,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       <div>
         <h1 className="text-xl font-bold">Settings</h1>
         <p className="text-xs text-muted">
-          Manage your monthly email summaries, appearance, household sharing, and workspace tools
+          Manage your monthly email summaries, smart alerts, appearance, household sharing, and
+          workspace tools
         </p>
       </div>
 
@@ -239,6 +250,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         >
           {feedback.text}
         </div>
+      )}
+
+      {/* Owner-only BYOK Plaid Setup promoted to top when not yet configured (NEVER shown to shared household members) */}
+      {isOwner && !plaidConfigured && (
+        <PlaidApiSetupCard
+          onPlaidConfigChanged={onPlaidConfigChanged}
+          onGoToAccounts={onGoToAccounts}
+          onStatusMessage={onStatusMessage}
+        />
       )}
 
       {/* ================================================================= */}
@@ -504,7 +524,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       />
 
       {/* ================================================================= */}
-      {/* 3. APPEARANCE, HOUSEHOLD ACCESS & WORKSPACE TOOLS                 */}
+      {/* 3. PLAID API SETUP (OWNER-ONLY — NEVER SHOWN TO SHARED MEMBERS)   */}
+      {/* ================================================================= */}
+      {isOwner && plaidConfigured && (
+        <PlaidApiSetupCard
+          onPlaidConfigChanged={onPlaidConfigChanged}
+          onGoToAccounts={onGoToAccounts}
+          onStatusMessage={onStatusMessage}
+        />
+      )}
+
+      {/* ================================================================= */}
+      {/* 4. PLATFORM ADMIN: APPROVED INDEPENDENT USERS (ADMIN-ONLY)        */}
+      {/* ================================================================= */}
+      {isPlatformAdmin && <AdminApprovedUsersCard onStatusMessage={onStatusMessage} />}
+
+      {/* ================================================================= */}
+      {/* 5. APPEARANCE, HOUSEHOLD ACCESS & WORKSPACE TOOLS                 */}
       {/* ================================================================= */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
         {/* Appearance */}

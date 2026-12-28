@@ -96,7 +96,7 @@ export interface NetWorthSnapshot {
 
 export interface PlaidConnectionSummary {
   id: string;
-  itemId: string;
+  itemId?: string;
   institutionName: string;
   status: 'healthy' | 'needs_reauth';
   lastSyncedAt: string;
@@ -104,8 +104,40 @@ export interface PlaidConnectionSummary {
 
 export interface PlaidStatusResponse {
   configured: boolean;
+  source?: 'byok' | 'server_default' | 'none';
   env: string;
   connections: PlaidConnectionSummary[];
+}
+
+export interface PlaidConfigStatus {
+  configured: boolean;
+  source: 'byok' | 'server_default' | 'none';
+  env: 'production' | 'sandbox';
+  maskedClientId: string;
+  redirectUri: string;
+  redirectUriConfigured: boolean;
+  verifiedAt: string | null;
+  updatedAt: string | null;
+  connectedBanksCount: number;
+  hasServerFallback?: boolean;
+  redirectUriWarning?: string | null;
+}
+
+export interface ApprovedUserEntry {
+  email: string;
+  isAdmin: boolean;
+  status: 'active' | 'invited';
+  plaidConfigured: boolean;
+  plaidSource: 'byok' | 'server_default' | 'none';
+  plaidEnv: string | null;
+  connectedBanksCount: number;
+  sharedMembersCount: number;
+}
+
+export interface ApprovedUsersResponse {
+  adminEmail: string;
+  appUrl: string;
+  users: ApprovedUserEntry[];
 }
 
 export type WorkspaceRole = 'owner' | 'editor' | 'viewer';
@@ -114,6 +146,7 @@ export interface WorkspaceContext {
   authorized: boolean;
   email: string;
   role?: WorkspaceRole;
+  isPlatformAdmin?: boolean;
   workspaceOwnerId?: string;
   ownerEmail?: string;
   sharedWithEmails?: string[];
