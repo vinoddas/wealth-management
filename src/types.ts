@@ -120,4 +120,67 @@ export interface WorkspaceContext {
   editorEmails?: string[];
 }
 
+export interface MonthlySummaryCategoryRow {
+  slug: string;
+  name: string;
+  color: string;
+  spentCents: number;
+  budgetCents: number;
+  overBudget: boolean;
+}
+
+export interface MonthlySummaryData {
+  monthKey: string;
+  monthLabel: string;
+  year: number;
+  isFullYearEnd: boolean;
+  generatedAt: string;
+  cashFlow: {
+    incomeCents: number;
+    expenseCents: number;
+    transferCents: number;
+    netGapCents: number;
+    savingsRate: number;
+    spendRatioPct: number;
+    transactionCount: number;
+    unreviewedCount: number;
+  };
+  topCategories: MonthlySummaryCategoryRow[];
+  wealth: {
+    hasSnapshot: boolean;
+    endingDate: string | null;
+    endingNetWorthCents: number;
+    assetsCents: number;
+    liabilitiesCents: number;
+    cashCents: number;
+    investmentsCents: number;
+    manualCents: number;
+    momDeltaCents: number | null;
+    momPct: number | null;
+    momComparedTo: string | null;
+    ytdDeltaCents: number | null;
+    ytdPct: number | null;
+    yoyDeltaCents: number | null;
+    yoyPct: number | null;
+  };
+}
+
+export interface MonthlySummaryMemberStatus {
+  email: string;
+  isOwner: boolean;
+  enabled: boolean;
+  lastSentMonthKey: string | null;
+}
+
+export interface MonthlySummarySettings {
+  myEmail: string;
+  myEnabled: boolean;
+  myLastSentMonthKey: string | null;
+  sendDayOfMonth: number;
+  emailConfigured: boolean;
+  senderEmail: string;
+  isOwner: boolean;
+  memberStatuses?: MonthlySummaryMemberStatus[];
+}
+
 export type ActiveTab = 'overview' | 'transactions' | 'budgets' | 'accounts';

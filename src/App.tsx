@@ -9,6 +9,7 @@ import {
   Lock,
   LogIn,
   LogOut,
+  Mail,
   Moon,
   PieChart,
   RefreshCw,
@@ -63,6 +64,7 @@ import { BudgetsView } from './components/BudgetsView';
 import { AccountsView } from './components/AccountsView';
 import { ShareModal, type SharedMember } from './components/ShareModal';
 import { CategoriesModal, type CategoryInput } from './components/CategoriesModal';
+import { MonthlySummaryModal } from './components/MonthlySummaryModal';
 import type {
   Account,
   AccountGroup,
@@ -125,6 +127,10 @@ export function App() {
     mode: 'list' | 'create';
     editCategory: Category | null;
   }>({ open: false, mode: 'list', editCategory: null });
+  const [summaryModal, setSummaryModal] = useState<{
+    open: boolean;
+    tab: 'preview' | 'settings';
+  }>({ open: false, tab: 'preview' });
   const [showAccountMenu, setShowAccountMenu] = useState(false);
   const [avatarFailed, setAvatarFailed] = useState(false);
   const familyCatsSeededRef = useRef<string | null>(null);
@@ -893,6 +899,16 @@ export function App() {
         </div>
 
         <div className="space-y-2 pt-4 border-t border-theme">
+          <button
+            onClick={() => setSummaryModal({ open: true, tab: 'preview' })}
+            className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium border border-theme surface-card hover:opacity-90 cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Mail className="w-3.5 h-3.5 text-[var(--primary)]" />
+              Monthly Summaries
+            </span>
+          </button>
+
           {isOwner && (
             <button
               onClick={() => setShowShareModal(true)}
@@ -1077,6 +1093,7 @@ export function App() {
               setActiveTab('transactions');
             }}
             onOpenBudgets={() => setActiveTab('budgets')}
+            onOpenMonthlySummary={(tab = 'preview') => setSummaryModal({ open: true, tab })}
             onSaveHistoricalSnapshot={async (input) => {
               const ownerUid = requireEditAccess();
               if (!ownerUid) return;
@@ -1293,6 +1310,16 @@ export function App() {
             </div>
 
             <div className="space-y-1">
+              <button
+                onClick={() => {
+                  setShowAccountMenu(false);
+                  setSummaryModal({ open: true, tab: 'settings' });
+                }}
+                className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-[color-mix(in_srgb,var(--fg)_6%,transparent)] cursor-pointer"
+              >
+                <Mail className="w-3.5 h-3.5 text-[var(--primary)]" />
+                <span>Monthly Summary Emails</span>
+              </button>
               {canEdit && (
                 <button
                   disabled={syncing}
@@ -1376,6 +1403,14 @@ export function App() {
           </div>
         </button>
       </div>
+
+      {/* Monthly Wealth Summary & Personal Email Settings Modal */}
+      <MonthlySummaryModal
+        open={summaryModal.open}
+        initialTab={summaryModal.tab}
+        onClose={() => setSummaryModal((prev) => ({ ...prev, open: false }))}
+        onStatusMessage={flashStatus}
+      />
 
       {/* Categories Manager Modal */}
       <CategoriesModal

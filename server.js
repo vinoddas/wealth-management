@@ -7,6 +7,13 @@ import { initializeApp as initializeAdminApp, getApps } from 'firebase-admin/app
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { getFirestore as getAdminFirestore } from 'firebase-admin/firestore';
 import { Configuration, PlaidApi, PlaidEnvironments, Products, CountryCode } from 'plaid';
+import {
+  buildMonthlySummaryData,
+  getPacificDateParts,
+  getSmtpConfig,
+  normalizeSummaryConfig,
+  sendMonthlySummaryEmail,
+} from './monthlySummaryService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1054,6 +1061,218 @@ app.post('/api/cron/daily-snapshot', async (req, res) => {
       return res.json({ ok: true, snapshot: snap });
     })
   );
+});
+
+// ============================================================================
+// Monthly Wealth Summary & Per-Member Opt-In Email Settings (Default: OFF)
+// ============================================================================
+app.get('/api/summaries/monthly', requireAuth, async (req, res) => {
+  try {
+    const requestedMonth = typeof req.query?.month === 'string' ? req.query.month : undefined;
+    const summary = await buildMonthlySummaryData(adminDb, req.workspaceOwnerId, requestedMonth);
+    res.json(summary);
+  } catch (err) {
+    console.error('Failed to build monthly summary:', err.message);
+    res.status(500).json({ error: 'Failed to load monthly summary.' });
+  }
+});
+
+app.get('/api/settings/monthly-summary', requireAuth, async (req, res) => {
+  try {
+    const wsDoc = await adminDb.collection('workspaces').doc(req.workspaceOwnerId).get();
+    const wsData = wsDoc.exists ? wsDoc.data() : {};
+    const cfg = normalizeSummaryConfig(wsData.monthlySummary);
+    const myEmail = (req.user.email || '').trim().toLowerCase();
+    const myPref = cfg.memberPrefs.find((p) => p.email === myEmail);
+    const smtp = getSmtpConfig(PRIMARY_OWNER_EMAIL);
+
+    const payload = {
+      myEmail,
+      myEnabled: Boolean(myPref?.enabled),
+      myLastSentMonthKey: myPref?.lastSentMonthKey || null,
+      sendDayOfMonth: cfg.sendDayOfMonth,
+      emailConfigured: smtp.configured,
+      senderEmail: smtp.user || PRIMARY_OWNER_EMAIL,
+      isOwner: req.role === 'owner',
+    };
+
+    if (req.role === 'owner') {
+      const ownerEmail = (wsData.ownerEmail || PRIMARY_OWNER_EMAIL).trim().toLowerCase();
+      const shared = Array.isArray(wsData.sharedWithEmails) ? wsData.sharedWithEmails : [];
+      const allMembers = Array.from(new Set([ownerEmail, ...shared.map((e) => String(e).toLowerCase())]));
+      const prefMap = new Map(cfg.memberPrefs.map((p) => [p.email, p]));
+      payload.memberStatuses = allMembers.map((email) => ({
+        email,
+        isOwner: email === ownerEmail,
+        enabled: Boolean(prefMap.get(email)?.enabled),
+        lastSentMonthKey: prefMap.get(email)?.lastSentMonthKey || null,
+      }));
+    }
+
+    res.json(payload);
+  } catch (err) {
+    console.error('Failed to load monthly summary settings:', err.message);
+    res.status(500).json({ error: 'Failed to load email summary settings.' });
+  }
+});
+
+app.put('/api/settings/monthly-summary', requireAuth, async (req, res) => {
+  try {
+    const wsRef = adminDb.collection('workspaces').doc(req.workspaceOwnerId);
+    const wsDoc = await wsRef.get();
+    const wsData = wsDoc.exists ? wsDoc.data() : {};
+    const cfg = normalizeSummaryConfig(wsData.monthlySummary);
+    const myEmail = (req.user.email || '').trim().toLowerCase();
+
+    // Every authorized member (owner, editor, or viewer) manages their own opt-in toggle independently
+    if (typeof req.body?.myEnabled === 'boolean') {
+      const idx = cfg.memberPrefs.findIndex((p) => p.email === myEmail);
+      if (idx >= 0) {
+        cfg.memberPrefs[idx] = { ...cfg.memberPrefs[idx], enabled: req.body.myEnabled };
+      } else {
+        cfg.memberPrefs.push({
+          email: myEmail,
+          enabled: req.body.myEnabled,
+          lastSentMonthKey: null,
+        });
+      }
+    }
+
+    // Only workspace owner can update the shared send day of month (1..5)
+    if (req.body?.sendDayOfMonth !== undefined) {
+      if (req.role !== 'owner') {
+        return res.status(403).json({ error: 'Only the workspace owner can change the monthly send day.' });
+      }
+      const parsedDay = Number(req.body.sendDayOfMonth);
+      if (!Number.isInteger(parsedDay) || parsedDay < 1 || parsedDay > 5) {
+        return res.status(400).json({ error: 'Send day must be between 1 and 5.' });
+      }
+      cfg.sendDayOfMonth = parsedDay;
+    }
+
+    const nowIso = new Date().toISOString();
+    await wsRef.set(
+      {
+        monthlySummary: cfg,
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    );
+
+    const myPref = cfg.memberPrefs.find((p) => p.email === myEmail);
+    res.json({
+      ok: true,
+      myEmail,
+      myEnabled: Boolean(myPref?.enabled),
+      myLastSentMonthKey: myPref?.lastSentMonthKey || null,
+      sendDayOfMonth: cfg.sendDayOfMonth,
+    });
+  } catch (err) {
+    console.error('Failed to save monthly summary settings:', err.message);
+    res.status(500).json({ error: 'Failed to save email summary settings.' });
+  }
+});
+
+app.post('/api/summaries/monthly/send-test', requireAuth, async (req, res) => {
+  try {
+    const myEmail = (req.user.email || '').trim().toLowerCase();
+    if (!myEmail) {
+      return res.status(400).json({ error: 'No verified email address found on your account.' });
+    }
+    const requestedMonth = typeof req.body?.monthKey === 'string' ? req.body.monthKey : undefined;
+    const summary = await buildMonthlySummaryData(adminDb, req.workspaceOwnerId, requestedMonth);
+    await sendMonthlySummaryEmail({
+      to: myEmail,
+      summary,
+      fallbackOwnerEmail: PRIMARY_OWNER_EMAIL,
+    });
+    res.json({ ok: true, sentTo: myEmail, monthKey: summary.monthKey });
+  } catch (err) {
+    if (err.code === 'EMAIL_NOT_CONFIGURED') {
+      return res.status(503).json({
+        error: 'Email delivery is not configured on the server yet. Add your Gmail App Password to activate sending.',
+        setupRequired: true,
+      });
+    }
+    console.error('Failed to send test monthly summary email:', err.message);
+    res.status(500).json({ error: 'Failed to send test email. Check Gmail SMTP credentials and try again.' });
+  }
+});
+
+// Scheduled Monthly Summary Sender (invoked by Cloud Scheduler on days 1-5 at 8:00 AM PT)
+app.post('/api/cron/monthly-summary', async (req, res) => {
+  const cronSecret = process.env.CRON_SECRET || '';
+  const provided = req.headers['x-cron-secret'];
+  if (!cronSecret || provided !== cronSecret) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+
+  const smtp = getSmtpConfig(PRIMARY_OWNER_EMAIL);
+  if (!smtp.configured) {
+    return res.json({ ok: true, skipped: true, reason: 'EMAIL_NOT_CONFIGURED' });
+  }
+
+  try {
+    const pt = getPacificDateParts();
+    const targetMonthKey = pt.prevMonthKey;
+    const wsSnap = await adminDb.collection('workspaces').get();
+    let sentCount = 0;
+    const details = [];
+
+    for (const wsDoc of wsSnap.docs) {
+      const wsData = wsDoc.data();
+      const cfg = normalizeSummaryConfig(wsData.monthlySummary);
+      if (pt.day < cfg.sendDayOfMonth) continue;
+
+      const ownerEmail = (wsData.ownerEmail || PRIMARY_OWNER_EMAIL).trim().toLowerCase();
+      const allowedSet = new Set([
+        ownerEmail,
+        ...(Array.isArray(wsData.sharedWithEmails)
+          ? wsData.sharedWithEmails.map((e) => String(e).trim().toLowerCase())
+          : []),
+      ]);
+
+      const dueRecipients = cfg.memberPrefs.filter(
+        (p) => p.enabled && allowedSet.has(p.email) && p.lastSentMonthKey !== targetMonthKey
+      );
+      if (dueRecipients.length === 0) continue;
+
+      const summary = await buildMonthlySummaryData(adminDb, wsDoc.id, targetMonthKey);
+      let updatedAny = false;
+
+      for (const pref of dueRecipients) {
+        try {
+          await sendMonthlySummaryEmail({
+            to: pref.email,
+            summary,
+            fallbackOwnerEmail: ownerEmail,
+          });
+          pref.lastSentMonthKey = targetMonthKey;
+          updatedAny = true;
+          sentCount++;
+          details.push({ workspaceId: wsDoc.id, email: pref.email, status: 'sent', monthKey: targetMonthKey });
+        } catch (sendErr) {
+          console.error(`Failed monthly summary send to ${pref.email}:`, sendErr.message);
+          details.push({ workspaceId: wsDoc.id, email: pref.email, status: 'error' });
+        }
+      }
+
+      if (updatedAny) {
+        await wsDoc.ref.set(
+          {
+            monthlySummary: cfg,
+            updatedAt: new Date().toISOString(),
+          },
+          { merge: true }
+        );
+      }
+    }
+
+    res.json({ ok: true, targetMonthKey, sentCount, details });
+  } catch (err) {
+    console.error('Cron monthly-summary failed:', err.message);
+    res.status(500).json({ error: 'Monthly summary cron failed.' });
+  }
 });
 
 // Full JSON backup export for any authorized member of the workspace

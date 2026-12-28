@@ -4,6 +4,7 @@ import {
   Calendar,
   Check,
   ChevronDown,
+  Mail,
   Pencil,
   Plus,
   Trash2,
@@ -45,6 +46,7 @@ interface OverviewViewProps {
   onMarkReviewed: (tx: Transaction) => void;
   onOpenNeedsReview: () => void;
   onOpenBudgets: () => void;
+  onOpenMonthlySummary?: (tab?: 'preview' | 'settings') => void;
   onSaveHistoricalSnapshot?: (input: {
     date: string;
     assetsDollars: number;
@@ -125,6 +127,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   onMarkReviewed,
   onOpenNeedsReview,
   onOpenBudgets,
+  onOpenMonthlySummary,
   onSaveHistoricalSnapshot,
   onDeleteHistoricalSnapshot,
 }) => {
@@ -890,6 +893,17 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 Year-over-Year
               </button>
             </div>
+
+            {onOpenMonthlySummary && (
+              <button
+                onClick={() => onOpenMonthlySummary('preview')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-theme surface-bg hover:border-[var(--primary)] cursor-pointer transition"
+                title="View monthly wealth summary & email settings"
+              >
+                <Mail className="w-3.5 h-3.5 text-[var(--primary)]" />
+                Monthly Summary
+              </button>
+            )}
 
             {canEdit && onSaveHistoricalSnapshot && (
               <button
