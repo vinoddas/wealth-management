@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "lucky-forcaster-mm2sj",
+    "production": "lucky-forcaster-mm2sj"
+  }
+}

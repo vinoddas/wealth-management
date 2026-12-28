@@ -1,0 +1,176 @@
+{
+  "entities": {
+    "Account": {
+      "title": "Account",
+      "description": "A linked or manual financial account (asset or liability).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Firebase Auth UID of the owner", "maxLength": 128 },
+        "name": { "type": "string", "description": "Display name of the account", "maxLength": 120 },
+        "institution": { "type": "string", "description": "Financial institution or Manual Asset", "maxLength": 100 },
+        "mask": { "type": "string", "description": "Last 4 digits or placeholder", "maxLength": 16 },
+        "group": { "type": "string", "description": "Cash, Investments, Manual Assets, Credit Cards, or Loans", "maxLength": 32 },
+        "accountClass": { "type": "string", "description": "asset or liability", "maxLength": 16 },
+        "balanceCents": { "type": "integer", "description": "Current account balance in integer cents" },
+        "source": { "type": "string", "description": "plaid or manual", "maxLength": 16 },
+        "status": { "type": "string", "description": "healthy, needs_reauth, or manual", "maxLength": 24 },
+        "includeInNetWorth": { "type": "boolean", "description": "Whether account counts toward net worth" },
+        "connectionId": { "type": "string", "description": "Optional Plaid connection ID", "maxLength": 128 },
+        "externalId": { "type": "string", "description": "Optional external Plaid account ID", "maxLength": 128 },
+        "lastSyncedAt": { "type": "string", "description": "ISO timestamp of last sync or update", "maxLength": 64 },
+        "updatedAt": { "type": "string", "description": "ISO timestamp of last modification", "maxLength": 64 }
+      },
+      "required": ["ownerId", "name", "institution", "mask", "group", "accountClass", "balanceCents", "source", "status", "includeInNetWorth", "lastSyncedAt", "updatedAt"]
+    },
+    "Transaction": {
+      "title": "Transaction",
+      "description": "A single ledger entry or split child transaction.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Firebase Auth UID of the owner", "maxLength": 128 },
+        "accountId": { "type": "string", "description": "Associated account document ID", "maxLength": 128 },
+        "date": { "type": "string", "description": "YYYY-MM-DD transaction date", "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "monthKey": { "type": "string", "description": "YYYY-MM month bucket", "maxLength": 7, "pattern": "^[0-9]{4}-[0-9]{2}$" },
+        "merchant": { "type": "string", "description": "User-facing merchant name", "maxLength": 160 },
+        "rawName": { "type": "string", "description": "Original bank statement string", "maxLength": 240 },
+        "type": { "type": "string", "description": "expense, income, or transfer", "maxLength": 16 },
+        "categoryId": { "type": "string", "description": "Category slug identifier", "maxLength": 64 },
+        "amountCents": { "type": "integer", "description": "Signed integer cents (negative outflow, positive inflow)" },
+        "pending": { "type": "boolean", "description": "Whether transaction is still pending" },
+        "reviewed": { "type": "boolean", "description": "Whether user has reviewed this transaction" },
+        "userModified": { "type": "boolean", "description": "Protects manual edits from bank re-sync overwrites" },
+        "isSplit": { "type": "boolean", "description": "Whether transaction was created via Split" },
+        "parentTxId": { "type": "string", "description": "Optional parent transaction ID for splits", "maxLength": 128 },
+        "transferPairId": { "type": "string", "description": "Optional linked opposite-side transfer ID", "maxLength": 128 },
+        "externalId": { "type": "string", "description": "Optional external provider transaction ID", "maxLength": 128 },
+        "pendingTransactionId": { "type": "string", "description": "Optional Plaid pending_transaction_id for settlement migration", "maxLength": 128 },
+        "notes": { "type": "string", "description": "Optional user notes", "maxLength": 500 },
+        "updatedAt": { "type": "string", "description": "ISO timestamp of last update", "maxLength": 64 }
+      },
+      "required": ["ownerId", "accountId", "date", "monthKey", "merchant", "rawName", "type", "categoryId", "amountCents", "pending", "reviewed", "userModified", "isSplit", "notes", "updatedAt"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Custom or default transaction category.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Firebase Auth UID of the owner", "maxLength": 128 },
+        "slug": { "type": "string", "description": "Category slug key", "maxLength": 64 },
+        "name": { "type": "string", "description": "Category display name", "maxLength": 64 },
+        "group": { "type": "string", "description": "Category group name", "maxLength": 40 },
+        "defaultType": { "type": "string", "description": "expense, income, or transfer", "maxLength": 16 },
+        "color": { "type": "string", "description": "Hex color token", "maxLength": 32 },
+        "sortOrder": { "type": "integer", "description": "Ordering weight" }
+      },
+      "required": ["ownerId", "slug", "name", "group", "defaultType", "color", "sortOrder"]
+    },
+    "MonthlyBudget": {
+      "title": "MonthlyBudget",
+      "description": "Monthly spending targets per category slug.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Firebase Auth UID of the owner", "maxLength": 128 },
+        "monthKey": { "type": "string", "description": "YYYY-MM month key", "maxLength": 7, "pattern": "^[0-9]{4}-[0-9]{2}$" },
+        "targets": { "type": "object", "description": "Map of category slug to monthly target in integer cents" },
+        "updatedAt": { "type": "string", "description": "ISO timestamp", "maxLength": 64 }
+      },
+      "required": ["ownerId", "monthKey", "targets", "updatedAt"]
+    },
+    "CategorizationRule": {
+      "title": "CategorizationRule",
+      "description": "Auto-categorization rule matched against incoming transactions.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Firebase Auth UID of the owner", "maxLength": 128 },
+        "pattern": { "type": "string", "description": "Case-insensitive merchant substring to match", "maxLength": 120 },
+        "setCategoryId": { "type": "string", "description": "Target category slug", "maxLength": 64 },
+        "setType": { "type": "string", "description": "expense, income, or transfer", "maxLength": 16 },
+        "appliedCount": { "type": "integer", "description": "Number of times rule has matched" },
+        "createdAt": { "type": "string", "description": "ISO timestamp", "maxLength": 64 }
+      },
+      "required": ["ownerId", "pattern", "setCategoryId", "setType", "appliedCount", "createdAt"]
+    },
+    "NetWorthSnapshot": {
+      "title": "NetWorthSnapshot",
+      "description": "Daily point-in-time snapshot of net worth and asset/liability totals.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Firebase Auth UID of the owner", "maxLength": 128 },
+        "date": { "type": "string", "description": "YYYY-MM-DD snapshot date", "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "netWorthCents": { "type": "integer", "description": "Total net worth in integer cents" },
+        "assetsCents": { "type": "integer", "description": "Total assets in integer cents" },
+        "liabilitiesCents": { "type": "integer", "description": "Total liabilities in integer cents" },
+        "cashCents": { "type": "integer", "description": "Cash total in integer cents" },
+        "investmentsCents": { "type": "integer", "description": "Investment accounts total in integer cents" },
+        "manualCents": { "type": "integer", "description": "Manual assets total in integer cents" },
+        "creditCents": { "type": "integer", "description": "Credit card liabilities in integer cents" },
+        "loansCents": { "type": "integer", "description": "Loans liabilities in integer cents" },
+        "updatedAt": { "type": "string", "description": "ISO timestamp", "maxLength": 64 }
+      },
+      "required": ["ownerId", "date", "netWorthCents", "assetsCents", "liabilitiesCents", "cashCents", "investmentsCents", "manualCents", "creditCents", "loansCents", "updatedAt"]
+    },
+    "PlaidConnection": {
+      "title": "PlaidConnection",
+      "description": "Server-only Plaid Item credentials and sync cursor. Never accessible from browser.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Firebase Auth UID of the owner", "maxLength": 128 },
+        "itemId": { "type": "string", "description": "Plaid Item ID", "maxLength": 128 },
+        "institutionName": { "type": "string", "description": "Linked bank name", "maxLength": 120 },
+        "encryptedAccessToken": { "type": "string", "description": "AES-256-GCM encrypted Plaid access_token", "maxLength": 1024 },
+        "syncCursor": { "type": "string", "description": "Plaid /transactions/sync cursor", "maxLength": 512 },
+        "status": { "type": "string", "description": "healthy or needs_reauth", "maxLength": 24 },
+        "lastSyncedAt": { "type": "string", "description": "ISO timestamp", "maxLength": 64 },
+        "createdAt": { "type": "string", "description": "ISO timestamp", "maxLength": 64 }
+      },
+      "required": ["ownerId", "itemId", "institutionName", "encryptedAccessToken", "syncCursor", "status", "lastSyncedAt", "createdAt"]
+    },
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Shared access settings controlling which verified Google emails can view or edit the owner's financial workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Firebase Auth UID of the primary owner", "maxLength": 128 },
+        "ownerEmail": { "type": "string", "description": "Primary owner verified email", "maxLength": 320 },
+        "sharedWithEmails": { "type": "array", "description": "List of invited lowercase Google emails with read access (max 10)" },
+        "editorEmails": { "type": "array", "description": "Subset of sharedWithEmails granted edit access (max 10)" },
+        "updatedAt": { "type": "string", "description": "ISO timestamp", "maxLength": 64 }
+      },
+      "required": ["ownerId", "ownerEmail", "sharedWithEmails", "editorEmails", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/workspaces/{workspaceId}": {
+      "schema": "Workspace",
+      "description": "Owner-managed household sharing configuration."
+    },
+    "/accounts/{accountId}": {
+      "schema": "Account",
+      "description": "Owner-scoped financial accounts."
+    },
+    "/transactions/{txId}": {
+      "schema": "Transaction",
+      "description": "Owner-scoped financial transactions."
+    },
+    "/categories/{categoryId}": {
+      "schema": "Category",
+      "description": "Owner-scoped custom and default categories."
+    },
+    "/budgets/{budgetId}": {
+      "schema": "MonthlyBudget",
+      "description": "Owner-scoped monthly budget targets."
+    },
+    "/rules/{ruleId}": {
+      "schema": "CategorizationRule",
+      "description": "Owner-scoped auto-categorization rules."
+    },
+    "/snapshots/{snapshotId}": {
+      "schema": "NetWorthSnapshot",
+      "description": "Owner-scoped daily net worth snapshots."
+    },
+    "/plaidConnections/{connectionId}": {
+      "schema": "PlaidConnection",
+      "description": "Server-only encrypted Plaid connection tokens and cursors."
+    }
+  }
+}

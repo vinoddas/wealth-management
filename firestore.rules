@@ -1,0 +1,289 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - Collection workspaces (ID: {ownerId}) -> Server-managed household access config: ownerId: string, ownerEmail: string, sharedWithEmails: list<string> (<= 10), editorEmails: list<string> (<= 10), updatedAt: string
+// - Collection accounts (ID: {accountId}) -> ownerId: string (required, immutable, <= 128), name: string (1..120), institution: string (1..100), mask: string (<= 16), group: enum (Cash|Investments|Manual Assets|Credit Cards|Loans), accountClass: enum (asset|liability, aligned with group), balanceCents: int (0..100000000000), source: enum (plaid|manual, immutable), status: enum (healthy|needs_reauth|manual), includeInNetWorth: bool, lastSyncedAt: string (<= 64), updatedAt: string (<= 64), optional immutable connectionId (<= 128), externalId (<= 128)
+// - Collection transactions (ID: {txId}) -> ownerId: string (required, immutable, <= 128), accountId: string (1..128), date: string YYYY-MM-DD (prefixed by monthKey), monthKey: string YYYY-MM, merchant: string (1..160), rawName: string (1..240), type: enum (expense|income|transfer), categoryId: string (1..64), amountCents: int (-100000000000..100000000000), pending: bool, reviewed: bool, userModified: bool, isSplit: bool, notes: string (<= 500), updatedAt: string (<= 64), optional parentTxId/transferPairId/externalId/pendingTransactionId (<= 128)
+// - Collection categories (ID: {ownerId}_cat_{slug}) -> ownerId: string (required, immutable, <= 128), slug: string (1..64, immutable), name: string (1..64), group: string (1..40), defaultType: enum (expense|income|transfer), color: string (1..32), sortOrder: int (0..10000)
+// - Collection budgets (ID: {ownerId}_{YYYY-MM}) -> ownerId: string (required, immutable, <= 128), monthKey: string YYYY-MM (immutable), targets: map (<= 100 entries), updatedAt: string (<= 64)
+// - Collection rules (ID: {ruleId}) -> ownerId: string (required, immutable, <= 128), pattern: string (1..120), setCategoryId: string (1..64), setType: enum (expense|income|transfer), appliedCount: int (0..1000000), createdAt: string (immutable, <= 64)
+// - Collection snapshots (ID: {ownerId}_{YYYY-MM-DD}) -> ownerId: string (required, immutable, <= 128), date: string YYYY-MM-DD (immutable), netWorthCents/assetsCents/liabilitiesCents/cashCents/investmentsCents/manualCents/creditCents/loansCents: int, updatedAt: string (<= 64)
+// - Collection plaidConnections (ID: {connectionId}) -> Server-only encrypted Plaid tokens & sync cursors (denied to all client SDKs)
+//
+// Access Matrix:
+// - workspaces -> get: primary owner or verified invited member; list/create/update/delete: server-only (Admin SDK)
+// - accounts -> get/list: primary owner or verified shared viewer/editor; create/update: primary owner or verified shared editor (+ schema validation & immutable origin fields); delete: primary owner only
+// - transactions, categories, budgets, rules, snapshots -> get/list: primary owner or verified shared viewer/editor; create/update/delete: primary owner or verified shared editor (+ schema validation & deterministic ID binding)
+// - plaidConnections -> get/list/create/update/delete: server-only (denied to browser clients)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isPrimaryOwner() {
+      return isAuthenticated()
+        && request.auth.token.email == 'vinod.krishnan@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isWorkspaceOwner(ownerId) {
+      return isPrimaryOwner() && request.auth.uid == ownerId;
+    }
+
+    function isSharedViewer(ownerId) {
+      return isAuthenticated()
+        && request.auth.token.email_verified == true
+        && exists(/databases/$(database)/documents/workspaces/$(ownerId))
+        && request.auth.token.email in get(/databases/$(database)/documents/workspaces/$(ownerId)).data.sharedWithEmails;
+    }
+
+    function isSharedEditor(ownerId) {
+      return isSharedViewer(ownerId)
+        && request.auth.token.email in get(/databases/$(database)/documents/workspaces/$(ownerId)).data.editorEmails;
+    }
+
+    function canReadWorkspace(ownerId) {
+      return isWorkspaceOwner(ownerId) || isSharedViewer(ownerId);
+    }
+
+    function canEditWorkspace(ownerId) {
+      return isWorkspaceOwner(ownerId) || isSharedEditor(ownerId);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isIsoDate(val) {
+      return val is string && val.size() == 10 && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isMonthKey(val) {
+      return val is string && val.size() == 7 && val.matches('^[0-9]{4}-[0-9]{2}$');
+    }
+
+    function isValidTxType(val) {
+      return val is string && val in ['expense', 'income', 'transfer'];
+    }
+
+    function isBoundedMoney(val) {
+      return val is int && val >= -100000000000 && val <= 100000000000;
+    }
+
+    function isValidAccount(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'institution', 'mask', 'group', 'accountClass',
+          'balanceCents', 'source', 'status', 'includeInNetWorth', 'lastSyncedAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'institution', 'mask', 'group', 'accountClass',
+          'balanceCents', 'source', 'status', 'includeInNetWorth',
+          'connectionId', 'externalId', 'lastSyncedAt', 'updatedAt'
+        ])
+        && isNonEmptyString(data.ownerId, 128)
+        && isNonEmptyString(data.name, 120)
+        && isNonEmptyString(data.institution, 100)
+        && data.mask is string && data.mask.size() <= 16
+        && data.group in ['Cash', 'Investments', 'Manual Assets', 'Credit Cards', 'Loans']
+        && data.accountClass in ['asset', 'liability']
+        && ((data.group in ['Cash', 'Investments', 'Manual Assets'] && data.accountClass == 'asset')
+            || (data.group in ['Credit Cards', 'Loans'] && data.accountClass == 'liability'))
+        && data.balanceCents is int && data.balanceCents >= 0 && data.balanceCents <= 100000000000
+        && data.source in ['plaid', 'manual']
+        && data.status in ['healthy', 'needs_reauth', 'manual']
+        && data.includeInNetWorth is bool
+        && isNonEmptyString(data.lastSyncedAt, 64)
+        && isNonEmptyString(data.updatedAt, 64)
+        && isOptionalString(data, 'connectionId', 128)
+        && isOptionalString(data, 'externalId', 128);
+    }
+
+    function isValidTransaction(data) {
+      return data.keys().hasAll([
+          'ownerId', 'accountId', 'date', 'monthKey', 'merchant', 'rawName',
+          'type', 'categoryId', 'amountCents', 'pending', 'reviewed',
+          'userModified', 'isSplit', 'notes', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'accountId', 'date', 'monthKey', 'merchant', 'rawName',
+          'type', 'categoryId', 'amountCents', 'pending', 'reviewed',
+          'userModified', 'isSplit', 'parentTxId', 'transferPairId',
+          'externalId', 'pendingTransactionId', 'notes', 'updatedAt'
+        ])
+        && isNonEmptyString(data.ownerId, 128)
+        && isNonEmptyString(data.accountId, 128)
+        && isIsoDate(data.date)
+        && isMonthKey(data.monthKey)
+        && data.date.matches('^' + data.monthKey + '-[0-9]{2}$')
+        && isNonEmptyString(data.merchant, 160)
+        && isNonEmptyString(data.rawName, 240)
+        && isValidTxType(data.type)
+        && isNonEmptyString(data.categoryId, 64)
+        && isBoundedMoney(data.amountCents)
+        && data.pending is bool
+        && data.reviewed is bool
+        && data.userModified is bool
+        && data.isSplit is bool
+        && data.notes is string && data.notes.size() <= 500
+        && isNonEmptyString(data.updatedAt, 64)
+        && isOptionalString(data, 'parentTxId', 128)
+        && isOptionalString(data, 'transferPairId', 128)
+        && isOptionalString(data, 'externalId', 128)
+        && isOptionalString(data, 'pendingTransactionId', 128);
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll([
+          'ownerId', 'slug', 'name', 'group', 'defaultType', 'color', 'sortOrder'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'slug', 'name', 'group', 'defaultType', 'color', 'sortOrder'
+        ])
+        && isNonEmptyString(data.ownerId, 128)
+        && isNonEmptyString(data.slug, 64)
+        && isNonEmptyString(data.name, 64)
+        && isNonEmptyString(data.group, 40)
+        && isValidTxType(data.defaultType)
+        && isNonEmptyString(data.color, 32)
+        && data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 10000;
+    }
+
+    function isValidBudget(data) {
+      return data.keys().hasAll(['ownerId', 'monthKey', 'targets', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'monthKey', 'targets', 'updatedAt'])
+        && isNonEmptyString(data.ownerId, 128)
+        && isMonthKey(data.monthKey)
+        && data.targets is map && data.targets.size() <= 100
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidRule(data) {
+      return data.keys().hasAll([
+          'ownerId', 'pattern', 'setCategoryId', 'setType', 'appliedCount', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'pattern', 'setCategoryId', 'setType', 'appliedCount', 'createdAt'
+        ])
+        && isNonEmptyString(data.ownerId, 128)
+        && isNonEmptyString(data.pattern, 120)
+        && isNonEmptyString(data.setCategoryId, 64)
+        && isValidTxType(data.setType)
+        && data.appliedCount is int && data.appliedCount >= 0 && data.appliedCount <= 1000000
+        && isNonEmptyString(data.createdAt, 64);
+    }
+
+    function isValidSnapshot(data) {
+      return data.keys().hasAll([
+          'ownerId', 'date', 'netWorthCents', 'assetsCents', 'liabilitiesCents',
+          'cashCents', 'investmentsCents', 'manualCents', 'creditCents', 'loansCents', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'date', 'netWorthCents', 'assetsCents', 'liabilitiesCents',
+          'cashCents', 'investmentsCents', 'manualCents', 'creditCents', 'loansCents', 'updatedAt'
+        ])
+        && isNonEmptyString(data.ownerId, 128)
+        && isIsoDate(data.date)
+        && isBoundedMoney(data.netWorthCents)
+        && isBoundedMoney(data.assetsCents)
+        && isBoundedMoney(data.liabilitiesCents)
+        && isBoundedMoney(data.cashCents)
+        && isBoundedMoney(data.investmentsCents)
+        && isBoundedMoney(data.manualCents)
+        && isBoundedMoney(data.creditCents)
+        && isBoundedMoney(data.loansCents)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    // Server-managed household sharing configuration (written exclusively via Admin SDK)
+    match /workspaces/{workspaceId} {
+      allow get: if isWorkspaceOwner(workspaceId)
+        || (isAuthenticated()
+            && request.auth.token.email_verified == true
+            && request.auth.token.email in resource.data.sharedWithEmails);
+      allow list, create, update, delete: if false;
+    }
+
+    match /accounts/{accountId} {
+      allow get, list: if canReadWorkspace(resource.data.ownerId);
+      allow create: if canEditWorkspace(request.resource.data.ownerId)
+        && isValidAccount(request.resource.data);
+      allow update: if canEditWorkspace(resource.data.ownerId)
+        && areImmutableFieldsUnchanged(['ownerId', 'source', 'connectionId', 'externalId'])
+        && isValidAccount(request.resource.data);
+      allow delete: if isWorkspaceOwner(resource.data.ownerId);
+    }
+
+    match /transactions/{txId} {
+      allow get, list: if canReadWorkspace(resource.data.ownerId);
+      allow create: if canEditWorkspace(request.resource.data.ownerId)
+        && isValidTransaction(request.resource.data);
+      allow update: if canEditWorkspace(resource.data.ownerId)
+        && areImmutableFieldsUnchanged(['ownerId'])
+        && isValidTransaction(request.resource.data);
+      allow delete: if canEditWorkspace(resource.data.ownerId);
+    }
+
+    match /categories/{categoryId} {
+      allow get, list: if canReadWorkspace(resource.data.ownerId);
+      allow create: if canEditWorkspace(request.resource.data.ownerId)
+        && categoryId == request.resource.data.ownerId + '_cat_' + request.resource.data.slug
+        && isValidCategory(request.resource.data);
+      allow update: if canEditWorkspace(resource.data.ownerId)
+        && areImmutableFieldsUnchanged(['ownerId', 'slug'])
+        && isValidCategory(request.resource.data);
+      allow delete: if canEditWorkspace(resource.data.ownerId);
+    }
+
+    match /budgets/{budgetId} {
+      allow get, list: if canReadWorkspace(resource.data.ownerId);
+      allow create: if canEditWorkspace(request.resource.data.ownerId)
+        && budgetId == request.resource.data.ownerId + '_' + request.resource.data.monthKey
+        && isValidBudget(request.resource.data);
+      allow update: if canEditWorkspace(resource.data.ownerId)
+        && areImmutableFieldsUnchanged(['ownerId', 'monthKey'])
+        && isValidBudget(request.resource.data);
+      allow delete: if canEditWorkspace(resource.data.ownerId);
+    }
+
+    match /rules/{ruleId} {
+      allow get, list: if canReadWorkspace(resource.data.ownerId);
+      allow create: if canEditWorkspace(request.resource.data.ownerId)
+        && isValidRule(request.resource.data);
+      allow update: if canEditWorkspace(resource.data.ownerId)
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
+        && isValidRule(request.resource.data);
+      allow delete: if canEditWorkspace(resource.data.ownerId);
+    }
+
+    match /snapshots/{snapshotId} {
+      allow get, list: if canReadWorkspace(resource.data.ownerId);
+      allow create: if canEditWorkspace(request.resource.data.ownerId)
+        && snapshotId == request.resource.data.ownerId + '_' + request.resource.data.date
+        && isValidSnapshot(request.resource.data);
+      allow update: if canEditWorkspace(resource.data.ownerId)
+        && areImmutableFieldsUnchanged(['ownerId', 'date'])
+        && isValidSnapshot(request.resource.data);
+      allow delete: if canEditWorkspace(resource.data.ownerId);
+    }
+
+    // Server-only encrypted Plaid connection tokens and cursors
+    match /plaidConnections/{connectionId} {
+      allow read, write: if false;
+    }
+
+    // Explicit default deny for all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

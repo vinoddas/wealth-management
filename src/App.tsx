@@ -1,0 +1,1408 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { collection, onSnapshot, query, where, type Unsubscribe } from 'firebase/firestore';
+import {
+  CreditCard,
+  ExternalLink,
+  LayoutDashboard,
+  ListOrdered,
+  Lock,
+  LogIn,
+  LogOut,
+  Moon,
+  PieChart,
+  RefreshCw,
+  ShieldCheck,
+  Sun,
+  Users,
+} from 'lucide-react';
+import {
+  auth,
+  db,
+  getAuthHeaders,
+  getStandaloneBrowserUrl,
+  handleFirestoreError,
+  isEmbeddedIframe,
+  OperationType,
+  signInWithGoogle,
+  signOutUser,
+} from './firebase';
+import {
+  computeWealthSummary,
+  DEFAULT_CATEGORIES,
+  formatCents,
+  getCurrentMonthKey,
+  type ParsedCsvRow,
+} from './data/defaults';
+import {
+  addManualAccount,
+  addManualTransaction,
+  bulkUpdateTransactions,
+  clearUserCollections,
+  createCustomCategory,
+  createRuleAndBackfill,
+  deleteAccount,
+  deleteCategoryAndReassign,
+  deleteHistoricalSnapshot,
+  deleteRule,
+  deleteTransaction,
+  ensureDefaultCategories,
+  ensureMissingDefaultCategories,
+  importCsvTransactions,
+  saveBudgetTarget,
+  saveHistoricalSnapshot,
+  seedSamplePortfolio,
+  splitTransaction,
+  updateAccountBalance,
+  updateCategory,
+  updateTransaction,
+} from './services/financeStore';
+import { OverviewView } from './components/OverviewView';
+import { TransactionsView, type QuickFilter } from './components/TransactionsView';
+import { BudgetsView } from './components/BudgetsView';
+import { AccountsView } from './components/AccountsView';
+import { ShareModal, type SharedMember } from './components/ShareModal';
+import { CategoriesModal, type CategoryInput } from './components/CategoriesModal';
+import type {
+  Account,
+  AccountGroup,
+  ActiveTab,
+  CategorizationRule,
+  Category,
+  MonthlyBudget,
+  NetWorthSnapshot,
+  PlaidStatusResponse,
+  Transaction,
+  TxType,
+  WorkspaceContext,
+} from './types';
+
+declare global {
+  interface Window {
+    Plaid?: {
+      create: (config: {
+        token: string;
+        onSuccess: (public_token: string, metadata: { institution?: { name?: string } }) => void;
+        onExit?: (err: unknown) => void;
+      }) => { open: () => void };
+    };
+  }
+}
+
+function loadPlaidLinkScript(): Promise<void> {
+  if (window.Plaid) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://cdn.plaid.com/link/v2/stable/link-initialize.js';
+    script.async = true;
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error('Failed to load Plaid Link widget.'));
+    document.head.appendChild(script);
+  });
+}
+
+function getInitials(displayName?: string | null, email?: string | null): string {
+  const src = (displayName || '').trim();
+  if (src) {
+    const parts = src.split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+    return parts[0].slice(0, 2).toUpperCase();
+  }
+  const em = (email || 'U').trim();
+  return em.slice(0, 2).toUpperCase();
+}
+
+export function App() {
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [workspaceCtx, setWorkspaceCtx] = useState<WorkspaceContext | null>(null);
+  const [workspaceLoading, setWorkspaceLoading] = useState(false);
+  const [authAlert, setAuthAlert] = useState<{ message: string; showExternalLink?: boolean } | null>(null);
+  const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [showShareModal, setShowShareModal] = useState(false);
+  const [categoriesModal, setCategoriesModal] = useState<{
+    open: boolean;
+    mode: 'list' | 'create';
+    editCategory: Category | null;
+  }>({ open: false, mode: 'list', editCategory: null });
+  const [showAccountMenu, setShowAccountMenu] = useState(false);
+  const [avatarFailed, setAvatarFailed] = useState(false);
+  const familyCatsSeededRef = useRef<string | null>(null);
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
+  const [monthKey, setMonthKey] = useState<string>(getCurrentMonthKey);
+  const [quickFilter, setQuickFilter] = useState<QuickFilter>('all');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [lightTheme, setLightTheme] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+
+  // Live Firestore state (populated only after sign-in + workspace authorization)
+  const [liveAccounts, setLiveAccounts] = useState<Account[]>([]);
+  const [liveTransactions, setLiveTransactions] = useState<Transaction[]>([]);
+  const [liveCategories, setLiveCategories] = useState<Category[]>([]);
+  const [liveBudgets, setLiveBudgets] = useState<MonthlyBudget[]>([]);
+  const [liveRules, setLiveRules] = useState<CategorizationRule[]>([]);
+  const [liveSnapshots, setLiveSnapshots] = useState<NetWorthSnapshot[]>([]);
+  const [plaidStatus, setPlaidStatus] = useState<PlaidStatusResponse | null>(null);
+
+  // Rule prompt toast after inline category/type edit
+  const [rulePrompt, setRulePrompt] = useState<{
+    merchant: string;
+    categoryId: string;
+    categoryName: string;
+    type: TxType;
+  } | null>(null);
+
+  // Theme class toggle
+  useEffect(() => {
+    document.documentElement.classList.toggle('theme-light', lightTheme);
+  }, [lightTheme]);
+
+  // Fetch non-sensitive Plaid status from backend when authorized
+  const refreshPlaidStatus = useCallback(async () => {
+    if (!auth.currentUser) {
+      setPlaidStatus(null);
+      return;
+    }
+    try {
+      const headers = await getAuthHeaders();
+      const resp = await fetch('/api/plaid/status', { headers });
+      if (resp.ok) {
+        setPlaidStatus(await resp.json());
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  // Auth lifecycle: verify Google Sign-In, then resolve workspace role (owner / editor / viewer / unauthorized)
+  useEffect(() => {
+    const unsubAuth = onAuthStateChanged(auth, async (u) => {
+      setUser(u);
+      setAuthReady(true);
+      setAuthAlert(null);
+
+      if (!u) {
+        setWorkspaceCtx(null);
+        setWorkspaceLoading(false);
+        setLiveAccounts([]);
+        setLiveTransactions([]);
+        setLiveCategories([]);
+        setLiveBudgets([]);
+        setLiveRules([]);
+        setLiveSnapshots([]);
+        setPlaidStatus(null);
+        return;
+      }
+
+      setWorkspaceLoading(true);
+      try {
+        const headers = await getAuthHeaders();
+        const resp = await fetch('/api/workspace/context', { headers });
+        if (resp.ok) {
+          const ctx: WorkspaceContext = await resp.json();
+          setWorkspaceCtx(ctx);
+        } else {
+          setWorkspaceCtx({ authorized: false, email: u.email || '' });
+        }
+      } catch {
+        setWorkspaceCtx({ authorized: false, email: u.email || '' });
+      } finally {
+        setWorkspaceLoading(false);
+      }
+    });
+
+    return () => unsubAuth();
+  }, []);
+
+  // Attach scoped Firestore listeners ONLY after workspace authorization resolves
+  useEffect(() => {
+    if (!user || !workspaceCtx?.authorized || !workspaceCtx.workspaceOwnerId) {
+      setLiveAccounts([]);
+      setLiveTransactions([]);
+      setLiveCategories([]);
+      setLiveBudgets([]);
+      setLiveRules([]);
+      setLiveSnapshots([]);
+      return;
+    }
+
+    const ownerUid = workspaceCtx.workspaceOwnerId;
+    refreshPlaidStatus();
+
+    const unsubs: Unsubscribe[] = [
+      onSnapshot(
+        query(collection(db, 'accounts'), where('ownerId', '==', ownerUid)),
+        (snap) => setLiveAccounts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Account, 'id'>) }))),
+        (err) => handleFirestoreError(err, OperationType.LIST, 'accounts')
+      ),
+      onSnapshot(
+        query(collection(db, 'transactions'), where('ownerId', '==', ownerUid)),
+        (snap) => setLiveTransactions(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Transaction, 'id'>) }))),
+        (err) => handleFirestoreError(err, OperationType.LIST, 'transactions')
+      ),
+      onSnapshot(
+        query(collection(db, 'categories'), where('ownerId', '==', ownerUid)),
+        (snap) => setLiveCategories(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Category, 'id'>) }))),
+        (err) => handleFirestoreError(err, OperationType.LIST, 'categories')
+      ),
+      onSnapshot(
+        query(collection(db, 'budgets'), where('ownerId', '==', ownerUid)),
+        (snap) => setLiveBudgets(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MonthlyBudget, 'id'>) }))),
+        (err) => handleFirestoreError(err, OperationType.LIST, 'budgets')
+      ),
+      onSnapshot(
+        query(collection(db, 'rules'), where('ownerId', '==', ownerUid)),
+        (snap) => setLiveRules(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CategorizationRule, 'id'>) }))),
+        (err) => handleFirestoreError(err, OperationType.LIST, 'rules')
+      ),
+      onSnapshot(
+        query(collection(db, 'snapshots'), where('ownerId', '==', ownerUid)),
+        (snap) => setLiveSnapshots(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<NetWorthSnapshot, 'id'>) }))),
+        (err) => handleFirestoreError(err, OperationType.LIST, 'snapshots')
+      ),
+    ];
+
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [user, workspaceCtx?.authorized, workspaceCtx?.workspaceOwnerId, refreshPlaidStatus]);
+
+  async function handleGoogleSignIn() {
+    const res = await signInWithGoogle();
+    if (res.user) {
+      setAuthAlert(null);
+      return;
+    }
+    if (res.errorMessage || res.needsExternalBrowser) {
+      setAuthAlert({
+        message: res.errorMessage || 'Sign in with Google to continue.',
+        showExternalLink: Boolean(res.needsExternalBrowser || isEmbeddedIframe()),
+      });
+    }
+  }
+
+  function flashStatus(msg: string) {
+    setStatusBanner(msg);
+    setTimeout(() => setStatusBanner((prev) => (prev === msg ? null : prev)), 4500);
+  }
+
+  const role = workspaceCtx?.role;
+  const isOwner = role === 'owner';
+  const canEdit = role === 'owner' || role === 'editor';
+  const workspaceOwnerId = workspaceCtx?.workspaceOwnerId || '';
+
+  function requireEditAccess(): string | null {
+    if (!user || !workspaceOwnerId) return null;
+    if (!canEdit) {
+      flashStatus('You have read-only (Viewer) access to this workspace.');
+      return null;
+    }
+    return workspaceOwnerId;
+  }
+
+  const sharedMembers: SharedMember[] = useMemo(() => {
+    const shared = workspaceCtx?.sharedWithEmails || [];
+    const editors = new Set(workspaceCtx?.editorEmails || []);
+    return shared.map((email) => ({
+      email,
+      role: editors.has(email) ? 'editor' : 'viewer',
+    }));
+  }, [workspaceCtx?.sharedWithEmails, workspaceCtx?.editorEmails]);
+
+  const categories = useMemo(() => {
+    if (liveCategories.length > 0) {
+      return [...liveCategories].sort((a, b) => a.sortOrder - b.sortOrder);
+    }
+    return DEFAULT_CATEGORIES.map((c) => ({
+      ...c,
+      id: `default_${c.slug}`,
+      ownerId: workspaceOwnerId,
+    }));
+  }, [liveCategories, workspaceOwnerId]);
+
+  // One-time upgrade for existing workspaces so newly added Kids & Kids Education defaults appear automatically
+  useEffect(() => {
+    if (!workspaceOwnerId || !canEdit || liveCategories.length === 0) return;
+    if (familyCatsSeededRef.current === workspaceOwnerId) return;
+    const storageKey = `meridian_seeded_kids_cats_v1_${workspaceOwnerId}`;
+    try {
+      if (window.localStorage.getItem(storageKey)) {
+        familyCatsSeededRef.current = workspaceOwnerId;
+        return;
+      }
+    } catch {
+      // Ignore storage access restrictions
+    }
+    familyCatsSeededRef.current = workspaceOwnerId;
+    ensureMissingDefaultCategories(workspaceOwnerId, liveCategories, ['kids', 'kids_education'])
+      .then(() => {
+        try {
+          window.localStorage.setItem(storageKey, '1');
+        } catch {
+          // Ignore
+        }
+      })
+      .catch(() => {
+        // Non-fatal
+      });
+  }, [workspaceOwnerId, canEdit, liveCategories]);
+
+  function openCategoriesModal(mode: 'list' | 'create' = 'list', editCategory?: Category) {
+    setCategoriesModal({ open: true, mode, editCategory: editCategory || null });
+  }
+
+  async function handleCreateCategory(input: CategoryInput) {
+    const ownerUid = requireEditAccess();
+    if (!ownerUid) return;
+    await ensureDefaultCategories(ownerUid, liveCategories);
+    await createCustomCategory(ownerUid, input, categories);
+    flashStatus(`Created category "${input.name}".`);
+  }
+
+  async function handleUpdateCategory(category: Category, patch: CategoryInput) {
+    const ownerUid = requireEditAccess();
+    if (!ownerUid) return;
+    await ensureDefaultCategories(ownerUid, liveCategories);
+    await updateCategory(ownerUid, category, patch);
+    flashStatus(`Updated category "${patch.name}".`);
+  }
+
+  async function handleDeleteCategory(category: Category) {
+    const ownerUid = requireEditAccess();
+    if (!ownerUid) return;
+    if (category.slug === 'uncategorized') return;
+    await ensureDefaultCategories(ownerUid, liveCategories);
+    const { reassignedTxCount } = await deleteCategoryAndReassign(
+      ownerUid,
+      category,
+      liveTransactions,
+      liveRules
+    );
+    if (categoryFilter === category.slug) {
+      setCategoryFilter('all');
+    }
+    flashStatus(
+      reassignedTxCount > 0
+        ? `Deleted "${category.name}" and moved ${reassignedTxCount} transaction${
+            reassignedTxCount === 1 ? '' : 's'
+          } to Uncategorized.`
+        : `Deleted category "${category.name}".`
+    );
+  }
+
+  const currentBudget = useMemo(
+    () => liveBudgets.find((b) => b.monthKey === monthKey),
+    [liveBudgets, monthKey]
+  );
+
+  const wealth = useMemo(() => computeWealthSummary(liveAccounts), [liveAccounts]);
+  const reviewCount = useMemo(
+    () => liveTransactions.filter((t) => !t.reviewed).length,
+    [liveTransactions]
+  );
+  const categoryMap = useMemo(() => new Map(categories.map((c) => [c.slug, c])), [categories]);
+
+  // =========================================================================
+  // Mutation Handlers (all scoped to workspaceOwnerId & role-checked)
+  // =========================================================================
+  async function handleUpdateTxType(tx: Transaction, newType: TxType) {
+    const ownerUid = requireEditAccess();
+    if (!ownerUid || tx.ownerId !== ownerUid) return;
+    const patch: Partial<Transaction> = { type: newType, reviewed: true };
+    if (newType === 'income' && tx.amountCents < 0) patch.amountCents = Math.abs(tx.amountCents);
+    if (newType === 'expense' && tx.amountCents > 0) patch.amountCents = -Math.abs(tx.amountCents);
+    if (newType === 'transfer' && !['cc_payment', 'inv_transfer'].includes(tx.categoryId)) {
+      patch.categoryId = 'cc_payment';
+    }
+    await updateTransaction(tx.id, patch);
+    const catId = patch.categoryId || tx.categoryId;
+    setRulePrompt({
+      merchant: tx.merchant,
+      categoryId: catId,
+      categoryName: categoryMap.get(catId)?.name || catId,
+      type: newType,
+    });
+  }
+
+  async function handleUpdateTxCategory(tx: Transaction, categoryId: string) {
+    const ownerUid = requireEditAccess();
+    if (!ownerUid || tx.ownerId !== ownerUid) return;
+    const cat = categoryMap.get(categoryId);
+    const nextType = cat ? cat.defaultType : tx.type;
+    const patch: Partial<Transaction> = { categoryId, type: nextType, reviewed: true };
+    if (nextType === 'income' && tx.amountCents < 0) patch.amountCents = Math.abs(tx.amountCents);
+    if (nextType === 'expense' && tx.amountCents > 0) patch.amountCents = -Math.abs(tx.amountCents);
+    await updateTransaction(tx.id, patch);
+    setRulePrompt({
+      merchant: tx.merchant,
+      categoryId,
+      categoryName: cat?.name || categoryId,
+      type: nextType,
+    });
+  }
+
+  async function handleUpdateTxMeta(tx: Transaction, patch: { merchant?: string; notes?: string }) {
+    const ownerUid = requireEditAccess();
+    if (!ownerUid || tx.ownerId !== ownerUid) return;
+    await updateTransaction(tx.id, patch);
+  }
+
+  async function handleMarkReviewed(tx: Transaction) {
+    const ownerUid = requireEditAccess();
+    if (!ownerUid || tx.ownerId !== ownerUid) return;
+    await updateTransaction(tx.id, { reviewed: true });
+  }
+
+  async function handleDeleteTx(txId: string) {
+    if (!requireEditAccess()) return;
+    await deleteTransaction(txId);
+    flashStatus('Transaction deleted.');
+  }
+
+  async function handleBulkUpdate(
+    ids: string[],
+    patch: { type?: TxType; categoryId?: string; reviewed?: boolean }
+  ) {
+    if (!requireEditAccess()) return;
+    await bulkUpdateTransactions(ids, patch, liveTransactions);
+    flashStatus(`Updated ${ids.length} transactions.`);
+  }
+
+  async function handleSplitTx(
+    original: Transaction,
+    parts: { categoryId: string; amountCents: number }[]
+  ) {
+    const ownerUid = requireEditAccess();
+    if (!ownerUid || original.ownerId !== ownerUid) return;
+    await splitTransaction(ownerUid, original, parts);
+    flashStatus(`Split "${original.merchant}" into ${parts.length} entries.`);
+  }
+
+  async function handleAddManualTx(input: {
+    accountId: string;
+    date: string;
+    merchant: string;
+    type: TxType;
+    categoryId: string;
+    amountDollars: number;
+    notes: string;
+  }) {
+    const ownerUid = requireEditAccess();
+    if (!ownerUid) return;
+    await ensureDefaultCategories(ownerUid, liveCategories);
+    await addManualTransaction(ownerUid, input);
+    flashStatus(`Added "${input.merchant}".`);
+  }
+
+  async function handleImportCsv(accountId: string, rows: ParsedCsvRow[]) {
+    const ownerUid = requireEditAccess();
+    if (!ownerUid) return;
+    await ensureDefaultCategories(ownerUid, liveCategories);
+    const result = await importCsvTransactions(ownerUid, accountId, rows, liveRules, liveTransactions);
+    flashStatus(
+      `Imported ${result.imported} transaction${result.imported === 1 ? '' : 's'}${
+        result.skippedDuplicates ? ` (${result.skippedDuplicates} duplicates skipped)` : ''
+      }.`
+    );
+  }
+
+  async function handleCreateRuleFromPrompt() {
+    if (!rulePrompt) return;
+    const ownerUid = requireEditAccess();
+    if (!ownerUid) return;
+    const count = await createRuleAndBackfill(
+      ownerUid,
+      rulePrompt.merchant,
+      rulePrompt.categoryId,
+      rulePrompt.type,
+      liveTransactions,
+      liveRules
+    );
+    setRulePrompt(null);
+    flashStatus(`Rule saved and applied to ${count} matching transaction${count === 1 ? '' : 's'}.`);
+  }
+
+  async function handleSync(connectionId?: string) {
+    if (!requireEditAccess()) return;
+    setSyncing(true);
+    try {
+      const headers = await getAuthHeaders();
+      const resp = await fetch('/api/plaid/sync', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          ...(connectionId ? { connectionId } : {}),
+          forceRefresh: true,
+        }),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data.plaidConfigured && Array.isArray(data.results) && data.results.length > 0) {
+          const okItems = data.results.filter((r: { status: string }) => r.status === 'ok');
+          const errItems = data.results.filter((r: { status: string }) => r.status !== 'ok');
+          const totalAccounts = okItems.reduce(
+            (sum: number, r: { accountsSynced?: number }) => sum + (r.accountsSynced || 0),
+            0
+          );
+          const totalAdded = okItems.reduce(
+            (sum: number, r: { addedCount?: number }) => sum + (r.addedCount || 0),
+            0
+          );
+          const reauthCount = errItems.filter(
+            (r: { code?: string }) => r.code === 'ITEM_LOGIN_REQUIRED'
+          ).length;
+
+          const parts: string[] = [];
+          if (okItems.length > 0) {
+            parts.push(
+              `Refreshed ${okItems.length} ${okItems.length === 1 ? 'institution' : 'institutions'}${
+                totalAccounts > 0 ? ` (${totalAccounts} ${totalAccounts === 1 ? 'account' : 'accounts'})` : ''
+              }`
+            );
+          }
+          if (totalAdded > 0) {
+            parts.push(`${totalAdded} new ${totalAdded === 1 ? 'transaction' : 'transactions'}`);
+          }
+          if (reauthCount > 0) {
+            parts.push(`${reauthCount} need re-authentication`);
+          } else if (errItems.length > 0) {
+            parts.push(`${errItems.length} failed to refresh`);
+          }
+          flashStatus(`${parts.join(' · ')} — Net Worth updated.`);
+        } else {
+          flashStatus('Refreshed accounts and updated today’s net worth snapshot.');
+        }
+        await refreshPlaidStatus();
+      } else {
+        flashStatus('Refresh failed. Please check your connection and try again.');
+      }
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  async function handleConnectPlaid(connectionId?: string, mode: 'all' | 'investments' = 'all') {
+    if (!isOwner || !workspaceOwnerId) {
+      flashStatus('Only the workspace owner can connect or manage bank links.');
+      return;
+    }
+    const headers = await getAuthHeaders();
+    const resp = await fetch('/api/plaid/link-token', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ connectionId, mode }),
+    });
+    if (!resp.ok) {
+      flashStatus('Unable to start Plaid Link. Verify server Plaid credentials.');
+      return;
+    }
+    const { link_token } = await resp.json();
+    await loadPlaidLinkScript();
+    if (!window.Plaid) {
+      flashStatus('Plaid Link script could not be loaded.');
+      return;
+    }
+    const isUpdateMode = Boolean(connectionId);
+    const handler = window.Plaid.create({
+      token: link_token,
+      onSuccess: async (public_token, metadata) => {
+        if (isUpdateMode) {
+          const syncResp = await fetch('/api/plaid/sync', {
+            method: 'POST',
+            headers: await getAuthHeaders(),
+            body: JSON.stringify({ connectionId }),
+          });
+          await refreshPlaidStatus();
+          if (syncResp.ok) {
+            flashStatus(
+              `Updated ${metadata?.institution?.name || 'connection'} and synced accounts.`
+            );
+          } else {
+            flashStatus('Permissions updated, but sync failed—click Sync & Snapshot to retry.');
+          }
+          return;
+        }
+
+        const exch = await fetch('/api/plaid/exchange', {
+          method: 'POST',
+          headers: await getAuthHeaders(),
+          body: JSON.stringify({
+            public_token,
+            institution_name: metadata?.institution?.name || 'Connected Institution',
+          }),
+        });
+        if (exch.ok) {
+          await ensureDefaultCategories(workspaceOwnerId, liveCategories);
+          await refreshPlaidStatus();
+          flashStatus(`Connected ${metadata?.institution?.name || 'institution'} and synced accounts.`);
+        } else {
+          flashStatus('Connected institution, but token exchange failed.');
+        }
+      },
+    });
+    handler.open();
+  }
+
+  async function handleSaveSharedMembers(nextMembers: SharedMember[]) {
+    const headers = await getAuthHeaders();
+    const resp = await fetch('/api/workspace/members', {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ members: nextMembers }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      throw new Error(data.error || 'Failed to update shared access.');
+    }
+    setWorkspaceCtx((prev) =>
+      prev
+        ? {
+            ...prev,
+            sharedWithEmails: data.sharedWithEmails,
+            editorEmails: data.editorEmails,
+          }
+        : prev
+    );
+    flashStatus('Updated shared access permissions.');
+  }
+
+  async function handleExportBackup() {
+    if (!user) return;
+    const headers = await getAuthHeaders();
+    const resp = await fetch('/api/export', { headers });
+    if (!resp.ok) {
+      flashStatus('Export failed.');
+      return;
+    }
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `meridian-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    flashStatus('Downloaded JSON backup.');
+  }
+
+  // =========================================================================
+  // GATE 1: Initial Auth / Workspace Resolution Loading
+  // =========================================================================
+  if (!authReady || (user && workspaceLoading)) {
+    return (
+      <div className="min-h-screen surface-bg text-fg flex items-center justify-center p-6">
+        <div className="text-center space-y-3">
+          <div className="w-10 h-10 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] font-bold text-base flex items-center justify-center mx-auto">
+            M
+          </div>
+          <div className="text-xs text-muted">Verifying secure session...</div>
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // GATE 2: Dedicated Login Screen (Zero financial data shown when signed out)
+  // =========================================================================
+  if (!user) {
+    return (
+      <div className="min-h-screen surface-bg text-fg flex items-center justify-center p-6">
+        <div className="surface-card border rounded-2xl w-full max-w-md p-7 shadow-2xl space-y-6">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-[var(--primary)] text-[var(--primary-fg)] font-bold text-base">
+                M
+              </div>
+              <div>
+                <h1 className="text-lg font-bold leading-tight">Meridian</h1>
+                <p className="text-xs text-muted">Private Wealth &amp; Cash Flow</p>
+              </div>
+            </div>
+            <button
+              onClick={() => setLightTheme((v) => !v)}
+              title="Toggle light/dark theme"
+              className="p-2 rounded-lg text-muted hover:text-fg cursor-pointer"
+            >
+              {lightTheme ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+            </button>
+          </div>
+
+          <div className="space-y-2 text-xs text-muted leading-relaxed">
+            <div className="flex items-center gap-2 text-fg font-semibold text-sm">
+              <ShieldCheck className="w-4 h-4 text-[var(--success)]" />
+              Private Household Access Only
+            </div>
+            <p>
+              Sign in with your authorized Google account to view net worth, connected accounts,
+              monthly budgets, and transactions.
+            </p>
+          </div>
+
+          {authAlert && (
+            <div
+              role="alert"
+              className="p-3 rounded-xl border border-[var(--warning)] soft-warning space-y-2 text-xs"
+            >
+              <div>{authAlert.message}</div>
+              {authAlert.showExternalLink && (
+                <a
+                  href={getStandaloneBrowserUrl()}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] font-medium"
+                >
+                  Open in Browser to Sign In
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              )}
+            </div>
+          )}
+
+          <button
+            onClick={handleGoogleSignIn}
+            className="w-full flex items-center justify-center gap-2.5 px-4 py-2.5 rounded-xl text-sm font-semibold bg-[var(--primary)] text-[var(--primary-fg)] hover:opacity-90 transition cursor-pointer"
+          >
+            <LogIn className="w-4 h-4" />
+            Sign in with Google
+          </button>
+
+          <p className="text-xs text-muted text-center">
+            Only the workspace owner and explicitly invited Google accounts can access data here.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // GATE 3: Unauthorized Signed-In Account Screen
+  // =========================================================================
+  if (!workspaceCtx?.authorized) {
+    return (
+      <div className="min-h-screen surface-bg text-fg flex items-center justify-center p-6">
+        <div className="surface-card border rounded-2xl w-full max-w-md p-7 shadow-2xl space-y-5 text-center">
+          <div className="w-11 h-11 rounded-xl soft-error flex items-center justify-center mx-auto">
+            <Lock className="w-5 h-5" />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="text-lg font-bold">Access Restricted</h1>
+            <p className="text-xs text-muted leading-relaxed">
+              <strong className="text-fg">{user.email}</strong> does not have permission to view
+              this Meridian workspace. Ask the workspace owner to add your Google email under{' '}
+              <strong>Shared Access</strong>.
+            </p>
+          </div>
+          <button
+            onClick={() => signOutUser()}
+            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold border border-theme surface-bg hover:opacity-90 cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Sign out &amp; Switch Account
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // AUTHORIZED WORKSPACE UI (Owner, Shared Editor, or Shared Viewer)
+  // =========================================================================
+  const navItems: { id: ActiveTab; label: string; icon: React.ReactNode; badge?: number }[] = [
+    { id: 'overview', label: 'Overview', icon: <LayoutDashboard className="w-4 h-4" /> },
+    {
+      id: 'transactions',
+      label: 'Transactions',
+      icon: <ListOrdered className="w-4 h-4" />,
+      badge: reviewCount > 0 ? reviewCount : undefined,
+    },
+    { id: 'budgets', label: 'Budgets', icon: <PieChart className="w-4 h-4" /> },
+    { id: 'accounts', label: 'Accounts', icon: <CreditCard className="w-4 h-4" /> },
+  ];
+
+  const isEmptyOwner = Boolean(isOwner && liveAccounts.length === 0 && liveTransactions.length === 0);
+
+  return (
+    <div className="min-h-screen flex flex-col md:flex-row surface-bg text-fg">
+      {/* Desktop Sidebar */}
+      <aside className="hidden md:flex md:flex-col md:w-60 shrink-0 surface-sidebar border-r border-theme p-4 justify-between">
+        <div className="space-y-6">
+          <div className="px-2 flex items-center justify-between">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg flex items-center justify-center bg-[var(--primary)] text-[var(--primary-fg)] font-bold text-sm">
+                M
+              </div>
+              <div>
+                <div className="font-semibold text-sm leading-tight">Meridian</div>
+                <div className="text-xs text-muted">
+                  {isOwner
+                    ? 'Personal Wealth'
+                    : role === 'editor'
+                      ? 'Shared · Editor'
+                      : 'Shared · Read-only'}
+                </div>
+              </div>
+            </div>
+            <button
+              onClick={() => setLightTheme((v) => !v)}
+              title="Toggle light/dark theme"
+              className="p-1.5 rounded-lg text-muted hover:text-fg cursor-pointer"
+            >
+              {lightTheme ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+            </button>
+          </div>
+
+          <nav className="space-y-1">
+            {navItems.map((item) => {
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setActiveTab(item.id)}
+                  className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition cursor-pointer ${
+                    active ? 'soft-primary font-semibold' : 'text-muted hover:text-fg'
+                  }`}
+                >
+                  {item.icon}
+                  <span>{item.label}</span>
+                  {item.badge !== undefined && (
+                    <span className="ml-auto text-xs px-1.5 py-0.5 rounded-full soft-warning tabular-nums">
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="pt-4 border-t border-theme px-2 space-y-2">
+            <div className="text-xs font-medium text-muted">Net Worth</div>
+            <div className="text-lg font-bold tabular-nums">
+              {formatCents(wealth.netWorthCents, false)}
+            </div>
+            <div className="flex items-center justify-between text-xs text-muted">
+              <span>Assets</span>
+              <span className="tabular-nums text-fg">{formatCents(wealth.assetsCents, false)}</span>
+            </div>
+            <div className="flex items-center justify-between text-xs text-muted">
+              <span>Liabilities</span>
+              <span className="tabular-nums text-fg">
+                {formatCents(wealth.liabilitiesCents, false)}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="space-y-2 pt-4 border-t border-theme">
+          {isOwner && (
+            <button
+              onClick={() => setShowShareModal(true)}
+              className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium border border-theme surface-card hover:opacity-90 cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Users className="w-3.5 h-3.5 text-[var(--primary)]" />
+                Shared Access
+              </span>
+              {sharedMembers.length > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full soft-primary tabular-nums">
+                  {sharedMembers.length}
+                </span>
+              )}
+            </button>
+          )}
+
+          {canEdit && (
+            <button
+              disabled={syncing}
+              onClick={() => handleSync()}
+              className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-medium border border-theme surface-card hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+              <span>{syncing ? 'Refreshing...' : 'Refresh All Accounts'}</span>
+            </button>
+          )}
+
+          <div className="flex items-center justify-between px-1 pt-1">
+            <div className="min-w-0">
+              <div className="text-xs font-medium truncate">
+                {user.displayName || 'Authorized User'}
+              </div>
+              <div className="text-xs text-muted truncate">{user.email}</div>
+            </div>
+            <button
+              onClick={() => signOutUser()}
+              title="Sign out"
+              className="p-1.5 rounded-lg text-muted hover:text-fg cursor-pointer shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Mobile Top Nav */}
+      <header className="md:hidden sticky top-0 z-20 surface-sidebar border-b border-theme">
+        <div className="flex items-center justify-between px-4 py-2.5">
+          <div className="flex items-center gap-2">
+            <div className="w-7 h-7 rounded-lg flex items-center justify-center bg-[var(--primary)] text-[var(--primary-fg)] font-bold text-xs">
+              M
+            </div>
+            <span className="font-semibold text-sm">Meridian</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {isOwner && (
+              <button
+                onClick={() => setShowShareModal(true)}
+                className="text-xs px-2.5 py-1.5 rounded-lg border border-theme surface-card inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Users className="w-3.5 h-3.5" />
+                Share
+              </button>
+            )}
+            <button
+              onClick={() => setLightTheme((v) => !v)}
+              className="p-1.5 rounded-lg text-muted cursor-pointer"
+              aria-label="Toggle theme"
+            >
+              {lightTheme ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+            </button>
+            {canEdit && (
+              <button
+                onClick={() => handleSync()}
+                disabled={syncing}
+                title="Refresh all connected accounts"
+                className="text-xs px-2.5 py-1.5 rounded-lg border border-theme surface-card flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                {syncing ? 'Refreshing' : 'Refresh'}
+              </button>
+            )}
+            <button
+              onClick={() => signOutUser()}
+              title="Sign out"
+              className="p-1.5 rounded-lg text-muted cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+        <nav className="flex items-center gap-1 px-3 pb-2 overflow-x-auto whitespace-nowrap">
+          {navItems.map((item) => {
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setActiveTab(item.id)}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium shrink-0 cursor-pointer ${
+                  active ? 'soft-primary font-semibold' : 'text-muted'
+                }`}
+              >
+                {item.label}
+                {item.badge !== undefined && (
+                  <span className="text-xs px-1.5 rounded-full soft-warning tabular-nums">
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+      </header>
+
+      {/* Main Content */}
+      <main className="flex-1 min-w-0 p-4 sm:p-6 pb-20 max-w-6xl w-full mx-auto space-y-5">
+        {/* Shared Member Notice */}
+        {!isOwner && (
+          <div className="surface-card border rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+            <span>
+              Viewing shared household workspace owned by{' '}
+              <strong className="text-fg">{workspaceCtx.ownerEmail}</strong> (
+              {role === 'editor' ? 'Editor access' : 'Read-only access'}).
+            </span>
+          </div>
+        )}
+
+        {/* Status Toast Banner */}
+        {statusBanner && (
+          <div className="px-3.5 py-2.5 rounded-xl soft-success border border-[var(--success)] text-xs font-medium">
+            {statusBanner}
+          </div>
+        )}
+
+        {/* First-Time Empty State for Owner */}
+        {isEmptyOwner && (
+          <div className="surface-card border rounded-2xl p-6 text-center space-y-4">
+            <div className="space-y-1">
+              <h2 className="text-lg font-bold">
+                Welcome to Meridian, {user.displayName?.split(' ')[0] || 'there'}
+              </h2>
+              <p className="text-xs text-muted max-w-md mx-auto">
+                Your personal workspace is empty and ready. Link your banks, add manual accounts, or
+                load a sample portfolio to test inline editing, budgets, and rules.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                onClick={async () => {
+                  await seedSamplePortfolio(workspaceOwnerId);
+                  flashStatus('Loaded sample portfolio into your workspace.');
+                }}
+                className="px-4 py-2 rounded-lg text-xs font-medium bg-[var(--primary)] text-[var(--primary-fg)] hover:opacity-90 cursor-pointer"
+              >
+                Load Sample Portfolio
+              </button>
+              <button
+                onClick={() => setActiveTab('accounts')}
+                className="px-4 py-2 rounded-lg text-xs font-medium border border-theme surface-bg hover:opacity-90 cursor-pointer"
+              >
+                Connect Bank or Add Manual Account
+              </button>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'overview' && (
+          <OverviewView
+            accounts={liveAccounts}
+            transactions={liveTransactions}
+            categories={categories}
+            budget={currentBudget}
+            snapshots={liveSnapshots}
+            monthKey={monthKey}
+            canEdit={canEdit}
+            onUpdateTxCategory={handleUpdateTxCategory}
+            onMarkReviewed={handleMarkReviewed}
+            onOpenNeedsReview={() => {
+              setQuickFilter('needs_review');
+              setCategoryFilter('all');
+              setActiveTab('transactions');
+            }}
+            onOpenBudgets={() => setActiveTab('budgets')}
+            onSaveHistoricalSnapshot={async (input) => {
+              const ownerUid = requireEditAccess();
+              if (!ownerUid) return;
+              await saveHistoricalSnapshot(ownerUid, input);
+              flashStatus(`Saved net worth snapshot for ${input.date}.`);
+            }}
+            onDeleteHistoricalSnapshot={async (snapshotId) => {
+              if (!requireEditAccess()) return;
+              await deleteHistoricalSnapshot(snapshotId);
+              flashStatus('Removed historical snapshot.');
+            }}
+          />
+        )}
+
+        {activeTab === 'transactions' && (
+          <TransactionsView
+            accounts={liveAccounts}
+            transactions={liveTransactions}
+            categories={categories}
+            rules={liveRules}
+            quickFilter={quickFilter}
+            categoryFilter={categoryFilter}
+            onChangeQuickFilter={setQuickFilter}
+            onChangeCategoryFilter={setCategoryFilter}
+            onUpdateTxType={handleUpdateTxType}
+            onUpdateTxCategory={handleUpdateTxCategory}
+            onUpdateTxMeta={handleUpdateTxMeta}
+            onMarkReviewed={handleMarkReviewed}
+            onDeleteTx={handleDeleteTx}
+            onBulkUpdate={handleBulkUpdate}
+            onSplitTx={handleSplitTx}
+            onAddManualTx={handleAddManualTx}
+            onImportCsv={handleImportCsv}
+            onDeleteRule={async (ruleId) => {
+              if (!requireEditAccess()) return;
+              await deleteRule(ruleId);
+              flashStatus('Rule removed.');
+            }}
+            onCleanupOrphans={async () => {
+              if (!isOwner) {
+                flashStatus('Only the workspace owner can clean up bank connections.');
+                return;
+              }
+              const headers = await getAuthHeaders();
+              const resp = await fetch('/api/data/cleanup-orphans', { method: 'POST', headers });
+              if (resp.ok) {
+                const data = await resp.json();
+                await refreshPlaidStatus();
+                flashStatus(
+                  `Cleaned up ${data.deletedTransactions} orphaned transaction${
+                    data.deletedTransactions === 1 ? '' : 's'
+                  }${
+                    data.deletedConnections
+                      ? ` and ${data.deletedConnections} disconnected bank link${
+                          data.deletedConnections === 1 ? '' : 's'
+                        }`
+                      : ''
+                  }.`
+                );
+              } else {
+                flashStatus('Failed to clean up orphaned transactions.');
+              }
+            }}
+            onOpenCategories={openCategoriesModal}
+          />
+        )}
+
+        {activeTab === 'budgets' && (
+          <BudgetsView
+            monthKey={monthKey}
+            onChangeMonthKey={setMonthKey}
+            transactions={liveTransactions}
+            categories={categories}
+            budget={currentBudget}
+            canEdit={canEdit}
+            onUpdateBudgetTarget={async (slug, targetCents) => {
+              const ownerUid = requireEditAccess();
+              if (!ownerUid) return;
+              await saveBudgetTarget(ownerUid, monthKey, currentBudget, slug, targetCents);
+              flashStatus('Budget target saved.');
+            }}
+            onOpenCategories={openCategoriesModal}
+            onInspectCategory={(slug) => {
+              setQuickFilter('all');
+              setCategoryFilter(slug);
+              setActiveTab('transactions');
+            }}
+          />
+        )}
+
+        {activeTab === 'accounts' && (
+          <AccountsView
+            accounts={liveAccounts}
+            plaidStatus={plaidStatus}
+            isSignedIn={Boolean(user)}
+            canManageBanks={isOwner}
+            canEdit={canEdit}
+            syncing={syncing}
+            onSyncAccounts={handleSync}
+            onOpenShareModal={isOwner ? () => setShowShareModal(true) : undefined}
+            onConnectPlaid={handleConnectPlaid}
+            onAddManualAccount={async (input) => {
+              const ownerUid = requireEditAccess();
+              if (!ownerUid) return;
+              await ensureDefaultCategories(ownerUid, liveCategories);
+              await addManualAccount(ownerUid, input, liveAccounts);
+              flashStatus(`Added "${input.name}".`);
+            }}
+            onUpdateManualBalance={async (accId, dollars) => {
+              const ownerUid = requireEditAccess();
+              if (!ownerUid) return;
+              await updateAccountBalance(ownerUid, accId, dollars, liveAccounts);
+              flashStatus('Updated account balance and Net Worth.');
+            }}
+            onDeleteAccount={async (accId) => {
+              if (!isOwner) {
+                flashStatus('Only the workspace owner can remove accounts.');
+                return;
+              }
+              const headers = await getAuthHeaders();
+              const resp = await fetch(`/api/accounts/${encodeURIComponent(accId)}`, {
+                method: 'DELETE',
+                headers,
+              });
+              if (resp.ok) {
+                const data = await resp.json();
+                await refreshPlaidStatus();
+                flashStatus(
+                  `Removed account and ${data.deletedTransactions || 0} associated transaction${
+                    data.deletedTransactions === 1 ? '' : 's'
+                  }.`
+                );
+              } else {
+                await deleteAccount(accId);
+                flashStatus('Account removed.');
+              }
+            }}
+            onExportBackup={handleExportBackup}
+            onLoadSampleData={async () => {
+              if (!isOwner) return;
+              await seedSamplePortfolio(workspaceOwnerId);
+              flashStatus('Loaded sample portfolio.');
+            }}
+            onClearAllData={async () => {
+              if (!isOwner) return;
+              const headers = await getAuthHeaders();
+              const resp = await fetch('/api/data/clear', { method: 'POST', headers });
+              if (!resp.ok) {
+                await clearUserCollections(workspaceOwnerId);
+              }
+              await refreshPlaidStatus();
+              flashStatus(
+                'Cleared all accounts, bank links, transactions, budgets, rules, and snapshots.'
+              );
+            }}
+          />
+        )}
+      </main>
+
+      {/* Auto-Categorization Rule Toast */}
+      {rulePrompt && (
+        <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-xl">
+          <div className="surface-card border border-[var(--primary)] shadow-2xl rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="min-w-0 flex-1">
+              Updated <strong>{rulePrompt.merchant}</strong> →{' '}
+              <span className="font-semibold">{rulePrompt.categoryName}</span> ({rulePrompt.type}).
+              Auto-apply to future &amp; past matches?
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                onClick={handleCreateRuleFromPrompt}
+                className="px-3 py-1.5 rounded-lg font-medium bg-[var(--primary)] text-[var(--primary-fg)] cursor-pointer"
+              >
+                Always apply to &ldquo;{rulePrompt.merchant}&rdquo;
+              </button>
+              <button
+                onClick={() => setRulePrompt(null)}
+                className="px-2 py-1 text-muted hover:text-fg cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom-Right Floating Account Badge & Quick Menu */}
+      <div className="fixed bottom-4 right-4 z-30 flex flex-col items-end gap-2">
+        {showAccountMenu && (
+          <div className="surface-card border border-theme rounded-2xl shadow-2xl w-64 p-3.5 space-y-3 text-xs">
+            <div className="flex items-center gap-2.5 pb-2.5 border-b border-theme">
+              {user.photoURL && !avatarFailed ? (
+                <img
+                  src={user.photoURL}
+                  alt={user.displayName || user.email || 'Account'}
+                  referrerPolicy="no-referrer"
+                  onError={() => setAvatarFailed(true)}
+                  className="w-9 h-9 rounded-full object-cover border border-theme shrink-0"
+                />
+              ) : (
+                <div className="w-9 h-9 rounded-full bg-[var(--primary)] text-[var(--primary-fg)] font-semibold text-xs flex items-center justify-center shrink-0">
+                  {getInitials(user.displayName, user.email)}
+                </div>
+              )}
+              <div className="min-w-0">
+                <div className="font-semibold text-fg truncate">
+                  {user.displayName || user.email?.split('@')[0] || 'Account'}
+                </div>
+                <div className="text-muted truncate">{user.email}</div>
+                <span className="inline-block mt-1 px-2 py-0.5 rounded-full soft-primary text-[11px] font-medium">
+                  {isOwner ? 'Workspace Owner' : role === 'editor' ? 'Shared Editor' : 'Read-only Viewer'}
+                </span>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              {canEdit && (
+                <button
+                  disabled={syncing}
+                  onClick={() => {
+                    setShowAccountMenu(false);
+                    handleSync();
+                  }}
+                  className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-[color-mix(in_srgb,var(--fg)_6%,transparent)] disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 text-[var(--primary)] ${syncing ? 'animate-spin' : ''}`}
+                  />
+                  <span>{syncing ? 'Refreshing Accounts...' : 'Refresh All Accounts'}</span>
+                </button>
+              )}
+              {isOwner && (
+                <button
+                  onClick={() => {
+                    setShowAccountMenu(false);
+                    setShowShareModal(true);
+                  }}
+                  className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg hover:bg-[color-mix(in_srgb,var(--fg)_6%,transparent)] cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Users className="w-3.5 h-3.5 text-[var(--primary)]" />
+                    Shared Access
+                  </span>
+                  {sharedMembers.length > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full soft-primary tabular-nums">
+                      {sharedMembers.length}
+                    </span>
+                  )}
+                </button>
+              )}
+              <button
+                onClick={() => setLightTheme((v) => !v)}
+                className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-[color-mix(in_srgb,var(--fg)_6%,transparent)] cursor-pointer"
+              >
+                {lightTheme ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
+                <span>{lightTheme ? 'Switch to Dark Mode' : 'Switch to Light Mode'}</span>
+              </button>
+              <button
+                onClick={() => {
+                  setShowAccountMenu(false);
+                  signOutUser();
+                }}
+                className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-[var(--error)] hover:bg-[color-mix(in_srgb,var(--error)_10%,transparent)] cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Sign out</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        <button
+          onClick={() => setShowAccountMenu((v) => !v)}
+          className="surface-card border border-theme hover:border-[var(--primary)] shadow-lg rounded-full pl-1.5 pr-3.5 py-1.5 flex items-center gap-2.5 cursor-pointer transition"
+          title={`Signed in as ${user.email}`}
+        >
+          {user.photoURL && !avatarFailed ? (
+            <img
+              src={user.photoURL}
+              alt={user.displayName || user.email || 'Account'}
+              referrerPolicy="no-referrer"
+              onError={() => setAvatarFailed(true)}
+              className="w-7 h-7 rounded-full object-cover border border-theme shrink-0"
+            />
+          ) : (
+            <div className="w-7 h-7 rounded-full bg-[var(--primary)] text-[var(--primary-fg)] font-semibold text-xs flex items-center justify-center shrink-0">
+              {getInitials(user.displayName, user.email)}
+            </div>
+          )}
+          <div className="text-left leading-tight">
+            <div className="text-xs font-semibold text-fg max-w-[140px] truncate">
+              {user.displayName || user.email?.split('@')[0] || 'Account'}
+            </div>
+            <div className="text-[11px] text-muted">
+              {isOwner ? 'Owner' : role === 'editor' ? 'Editor' : 'Viewer'}
+            </div>
+          </div>
+        </button>
+      </div>
+
+      {/* Categories Manager Modal */}
+      <CategoriesModal
+        open={categoriesModal.open}
+        initialMode={categoriesModal.mode}
+        initialEditCategory={categoriesModal.editCategory}
+        categories={categories}
+        transactions={liveTransactions}
+        canEdit={canEdit}
+        onClose={() => setCategoriesModal((prev) => ({ ...prev, open: false, editCategory: null }))}
+        onCreateCategory={handleCreateCategory}
+        onUpdateCategory={handleUpdateCategory}
+        onDeleteCategory={handleDeleteCategory}
+      />
+
+      {/* Owner Shared Access Modal */}
+      {isOwner && (
+        <ShareModal
+          open={showShareModal}
+          onClose={() => setShowShareModal(false)}
+          ownerEmail={workspaceCtx.ownerEmail || user.email || ''}
+          members={sharedMembers}
+          onSaveMembers={handleSaveSharedMembers}
+        />
+      )}
+    </div>
+  );
+}
+
+export default App;

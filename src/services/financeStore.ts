@@ -1,0 +1,647 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  query,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { db, handleFirestoreError, OperationType } from '../firebase';
+import {
+  buildSampleDataset,
+  computeWealthSummary,
+  DEFAULT_BUDGET_TARGETS_CENTS,
+  DEFAULT_CATEGORIES,
+  getCurrentMonthKey,
+  type ParsedCsvRow,
+} from '../data/defaults';
+import type {
+  Account,
+  AccountGroup,
+  CategorizationRule,
+  Category,
+  MonthlyBudget,
+  Transaction,
+  TxType,
+} from '../types';
+
+export async function ensureDefaultCategories(ownerId: string, existing: Category[]): Promise<void> {
+  if (existing.length > 0) return;
+  try {
+    const batch = writeBatch(db);
+    for (const c of DEFAULT_CATEGORIES) {
+      const id = `${ownerId}_cat_${c.slug}`;
+      batch.set(doc(db, 'categories', id), { ...c, ownerId });
+    }
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'categories');
+  }
+}
+
+export async function seedSamplePortfolio(ownerId: string): Promise<void> {
+  const sample = buildSampleDataset(ownerId);
+  try {
+    const batch = writeBatch(db);
+    for (const c of sample.categories) {
+      const { id, ...data } = c;
+      batch.set(doc(db, 'categories', id), data);
+    }
+    for (const a of sample.accounts) {
+      const { id, ...data } = a;
+      batch.set(doc(db, 'accounts', id), data);
+    }
+    for (const t of sample.transactions) {
+      const { id, ...data } = t;
+      batch.set(doc(db, 'transactions', id), data);
+    }
+    {
+      const { id, ...data } = sample.budget;
+      batch.set(doc(db, 'budgets', id), data);
+    }
+    for (const r of sample.rules) {
+      const { id, ...data } = r;
+      batch.set(doc(db, 'rules', id), data);
+    }
+    for (const s of sample.snapshots) {
+      const { id, ...data } = s;
+      batch.set(doc(db, 'snapshots', id), data);
+    }
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'accounts');
+  }
+}
+
+export async function clearUserCollections(ownerId: string): Promise<void> {
+  const names = ['accounts', 'transactions', 'budgets', 'rules', 'snapshots'];
+  try {
+    for (const colName of names) {
+      const snap = await getDocs(query(collection(db, colName), where('ownerId', '==', ownerId)));
+      if (snap.empty) continue;
+      const batch = writeBatch(db);
+      snap.docs.forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, 'accounts');
+  }
+}
+
+export async function updateTransaction(
+  txId: string,
+  patch: Partial<Omit<Transaction, 'id' | 'ownerId'>>
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'transactions', txId), {
+      ...patch,
+      userModified: true,
+      updatedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `transactions/${txId}`);
+  }
+}
+
+export async function addManualTransaction(
+  ownerId: string,
+  input: {
+    accountId: string;
+    date: string;
+    merchant: string;
+    type: TxType;
+    categoryId: string;
+    amountDollars: number;
+    notes: string;
+  }
+): Promise<void> {
+  const absCents = Math.round(Math.abs(input.amountDollars) * 100);
+  const amountCents = input.type === 'income' ? absCents : -absCents;
+  const nowIso = new Date().toISOString();
+  const id = `${ownerId}_tx_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const payload: Omit<Transaction, 'id'> = {
+    ownerId,
+    accountId: input.accountId,
+    date: input.date,
+    monthKey: input.date.slice(0, 7),
+    merchant: input.merchant.trim().slice(0, 160),
+    rawName: 'MANUAL ENTRY',
+    type: input.type,
+    categoryId: input.categoryId,
+    amountCents,
+    pending: false,
+    reviewed: true,
+    userModified: true,
+    isSplit: false,
+    notes: input.notes.trim().slice(0, 500),
+    updatedAt: nowIso,
+  };
+  try {
+    await setDoc(doc(db, 'transactions', id), payload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `transactions/${id}`);
+  }
+}
+
+export async function deleteTransaction(txId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'transactions', txId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `transactions/${txId}`);
+  }
+}
+
+export async function bulkUpdateTransactions(
+  txIds: string[],
+  patch: { type?: TxType; categoryId?: string; reviewed?: boolean },
+  allTransactions: Transaction[]
+): Promise<void> {
+  if (txIds.length === 0) return;
+  const nowIso = new Date().toISOString();
+  const map = new Map(allTransactions.map((t) => [t.id, t]));
+  try {
+    const batch = writeBatch(db);
+    for (const id of txIds) {
+      const existing = map.get(id);
+      if (!existing) continue;
+      const updates: Record<string, unknown> = {
+        reviewed: patch.reviewed ?? true,
+        userModified: true,
+        updatedAt: nowIso,
+      };
+      if (patch.type) {
+        updates.type = patch.type;
+        if (patch.type === 'income' && existing.amountCents < 0) {
+          updates.amountCents = Math.abs(existing.amountCents);
+        } else if (patch.type === 'expense' && existing.amountCents > 0) {
+          updates.amountCents = -Math.abs(existing.amountCents);
+        }
+      }
+      if (patch.categoryId) {
+        updates.categoryId = patch.categoryId;
+      }
+      batch.update(doc(db, 'transactions', id), updates);
+    }
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, 'transactions');
+  }
+}
+
+export async function splitTransaction(
+  ownerId: string,
+  original: Transaction,
+  parts: { categoryId: string; amountCents: number; notes?: string }[]
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const sign = original.amountCents < 0 ? -1 : 1;
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'transactions', original.id));
+    parts.forEach((p, idx) => {
+      const newId = `${original.id}_split_${idx + 1}_${Date.now()}`;
+      const newTx: Omit<Transaction, 'id'> = {
+        ownerId,
+        accountId: original.accountId,
+        date: original.date,
+        monthKey: original.monthKey,
+        merchant: original.merchant,
+        rawName: original.rawName,
+        type: original.type,
+        categoryId: p.categoryId,
+        amountCents: sign * Math.abs(p.amountCents),
+        pending: original.pending,
+        reviewed: true,
+        userModified: true,
+        isSplit: true,
+        parentTxId: original.id,
+        notes: (p.notes || `Split (${idx + 1}/${parts.length}) from ${original.merchant}`).slice(0, 500),
+        updatedAt: nowIso,
+      };
+      batch.set(doc(db, 'transactions', newId), newTx);
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `transactions/${original.id}`);
+  }
+}
+
+export async function createRuleAndBackfill(
+  ownerId: string,
+  pattern: string,
+  setCategoryId: string,
+  setType: TxType,
+  transactions: Transaction[],
+  existingRules: CategorizationRule[]
+): Promise<number> {
+  const normalized = pattern.trim().toUpperCase().slice(0, 120);
+  if (!normalized) return 0;
+  const nowIso = new Date().toISOString();
+
+  const matches = transactions.filter(
+    (t) =>
+      t.merchant.toUpperCase().includes(normalized) ||
+      t.rawName.toUpperCase().includes(normalized)
+  );
+
+  try {
+    const batch = writeBatch(db);
+    for (const tx of matches) {
+      const amountCents =
+        setType === 'income'
+          ? Math.abs(tx.amountCents)
+          : setType === 'expense'
+            ? -Math.abs(tx.amountCents)
+            : tx.amountCents;
+      batch.update(doc(db, 'transactions', tx.id), {
+        categoryId: setCategoryId,
+        type: setType,
+        amountCents,
+        reviewed: true,
+        userModified: true,
+        updatedAt: nowIso,
+      });
+    }
+
+    const existing = existingRules.find((r) => r.pattern.toUpperCase() === normalized);
+    const ruleId = existing ? existing.id : `${ownerId}_rule_${Date.now()}`;
+    batch.set(doc(db, 'rules', ruleId), {
+      ownerId,
+      pattern: normalized,
+      setCategoryId,
+      setType,
+      appliedCount: matches.length,
+      createdAt: existing?.createdAt || nowIso,
+    });
+    await batch.commit();
+    return matches.length;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'rules');
+  }
+}
+
+export async function deleteRule(ruleId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'rules', ruleId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `rules/${ruleId}`);
+  }
+}
+
+export async function saveBudgetTarget(
+  ownerId: string,
+  monthKey: string,
+  existingBudget: MonthlyBudget | undefined,
+  categorySlug: string,
+  targetCents: number
+): Promise<void> {
+  const id = `${ownerId}_${monthKey}`;
+  const targets = {
+    ...(existingBudget?.targets || DEFAULT_BUDGET_TARGETS_CENTS),
+    [categorySlug]: Math.max(0, Math.round(targetCents)),
+  };
+  try {
+    await setDoc(doc(db, 'budgets', id), {
+      ownerId,
+      monthKey,
+      targets,
+      updatedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `budgets/${id}`);
+  }
+}
+
+export async function ensureMissingDefaultCategories(
+  ownerId: string,
+  existing: Category[],
+  slugs: string[]
+): Promise<number> {
+  const existingSlugs = new Set(existing.map((c) => c.slug));
+  const missing = DEFAULT_CATEGORIES.filter(
+    (c) => slugs.includes(c.slug) && !existingSlugs.has(c.slug)
+  );
+  if (missing.length === 0) return 0;
+  try {
+    const batch = writeBatch(db);
+    for (const c of missing) {
+      const id = `${ownerId}_cat_${c.slug}`;
+      batch.set(doc(db, 'categories', id), { ...c, ownerId });
+    }
+    await batch.commit();
+    return missing.length;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'categories');
+  }
+}
+
+export async function createCustomCategory(
+  ownerId: string,
+  input: { name: string; group: string; defaultType: TxType; color: string },
+  existingCategories: Category[]
+): Promise<string> {
+  const baseSlug =
+    input.name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_|_$/g, '')
+      .slice(0, 44) || `cat_${Date.now()}`;
+
+  const existingSlugs = new Set(existingCategories.map((c) => c.slug));
+  let finalSlug = baseSlug;
+  let suffix = 2;
+  while (existingSlugs.has(finalSlug)) {
+    finalSlug = `${baseSlug.slice(0, 40)}_${suffix++}`;
+  }
+
+  const maxOrder = existingCategories.reduce((m, c) => Math.max(m, c.sortOrder || 0), 0);
+  const id = `${ownerId}_cat_${finalSlug}`;
+  try {
+    await setDoc(doc(db, 'categories', id), {
+      ownerId,
+      slug: finalSlug,
+      name: input.name.trim().slice(0, 64),
+      group: (input.group.trim() || 'Lifestyle').slice(0, 40),
+      defaultType: input.defaultType,
+      color: (input.color.trim() || '#3b82f6').slice(0, 32),
+      sortOrder: Math.min(10000, maxOrder + 1),
+    });
+    return finalSlug;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `categories/${id}`);
+  }
+}
+
+export async function updateCategory(
+  ownerId: string,
+  category: Category,
+  patch: { name: string; group: string; defaultType: TxType; color: string }
+): Promise<void> {
+  const docId = `${ownerId}_cat_${category.slug}`;
+  try {
+    await updateDoc(doc(db, 'categories', docId), {
+      name: patch.name.trim().slice(0, 64),
+      group: (patch.group.trim() || category.group || 'Lifestyle').slice(0, 40),
+      defaultType: patch.defaultType,
+      color: (patch.color.trim() || category.color || '#3b82f6').slice(0, 32),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `categories/${docId}`);
+  }
+}
+
+export async function deleteCategoryAndReassign(
+  ownerId: string,
+  category: Category,
+  transactions: Transaction[],
+  rules: CategorizationRule[]
+): Promise<{ reassignedTxCount: number; updatedRuleCount: number }> {
+  if (category.slug === 'uncategorized') {
+    return { reassignedTxCount: 0, updatedRuleCount: 0 };
+  }
+  const nowIso = new Date().toISOString();
+  const affectedTx = transactions.filter((t) => t.categoryId === category.slug);
+  const affectedRules = rules.filter((r) => r.setCategoryId === category.slug);
+  const docId = `${ownerId}_cat_${category.slug}`;
+
+  try {
+    // Reassign transactions in chunks of 400
+    for (let i = 0; i < affectedTx.length; i += 400) {
+      const batch = writeBatch(db);
+      affectedTx.slice(i, i + 400).forEach((tx) => {
+        batch.update(doc(db, 'transactions', tx.id), {
+          categoryId: 'uncategorized',
+          updatedAt: nowIso,
+        });
+      });
+      await batch.commit();
+    }
+
+    // Reassign rules & delete category doc
+    const finalBatch = writeBatch(db);
+    affectedRules.forEach((rule) => {
+      finalBatch.update(doc(db, 'rules', rule.id), {
+        setCategoryId: 'uncategorized',
+      });
+    });
+    finalBatch.delete(doc(db, 'categories', docId));
+    await finalBatch.commit();
+
+    return {
+      reassignedTxCount: affectedTx.length,
+      updatedRuleCount: affectedRules.length,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `categories/${docId}`);
+  }
+}
+
+export async function recordClientSnapshot(ownerId: string, accounts: Account[]): Promise<void> {
+  const today = new Date().toISOString().slice(0, 10);
+  const nowIso = new Date().toISOString();
+  const w = computeWealthSummary(accounts);
+  const snapId = `${ownerId}_${today}`;
+  try {
+    await setDoc(doc(db, 'snapshots', snapId), {
+      ownerId,
+      date: today,
+      ...w,
+      updatedAt: nowIso,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `snapshots/${snapId}`);
+  }
+}
+
+export async function saveHistoricalSnapshot(
+  ownerId: string,
+  input: { date: string; assetsDollars: number; liabilitiesDollars: number }
+): Promise<void> {
+  const date = input.date.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    throw new Error('Snapshot date must be in YYYY-MM-DD format.');
+  }
+  const assetsCents = Math.min(100000000000, Math.max(0, Math.round((Number(input.assetsDollars) || 0) * 100)));
+  const liabilitiesCents = Math.min(
+    100000000000,
+    Math.max(0, Math.round((Number(input.liabilitiesDollars) || 0) * 100))
+  );
+  const netWorthCents = assetsCents - liabilitiesCents;
+  const nowIso = new Date().toISOString();
+  const snapId = `${ownerId}_${date}`;
+  try {
+    await setDoc(doc(db, 'snapshots', snapId), {
+      ownerId,
+      date,
+      netWorthCents,
+      assetsCents,
+      liabilitiesCents,
+      cashCents: 0,
+      investmentsCents: 0,
+      manualCents: assetsCents,
+      creditCents: 0,
+      loansCents: liabilitiesCents,
+      updatedAt: nowIso,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `snapshots/${snapId}`);
+  }
+}
+
+export async function deleteHistoricalSnapshot(snapshotId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'snapshots', snapshotId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `snapshots/${snapshotId}`);
+  }
+}
+
+export async function addManualAccount(
+  ownerId: string,
+  input: {
+    name: string;
+    institution: string;
+    mask: string;
+    group: AccountGroup;
+    balanceDollars: number;
+  },
+  existingAccounts: Account[]
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const accountClass =
+    input.group === 'Credit Cards' || input.group === 'Loans' ? 'liability' : 'asset';
+  const id = `${ownerId}_acc_${Date.now()}`;
+  const newAcc: Omit<Account, 'id'> = {
+    ownerId,
+    name: input.name.trim().slice(0, 120),
+    institution: (input.institution.trim() || 'Manual Account').slice(0, 100),
+    mask: (input.mask.trim() || '----').slice(0, 16),
+    group: input.group,
+    accountClass,
+    balanceCents: Math.round(Math.abs(input.balanceDollars) * 100),
+    source: 'manual',
+    status: 'manual',
+    includeInNetWorth: true,
+    lastSyncedAt: nowIso,
+    updatedAt: nowIso,
+  };
+  try {
+    await setDoc(doc(db, 'accounts', id), newAcc);
+    await recordClientSnapshot(ownerId, [...existingAccounts, { id, ...newAcc }]);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `accounts/${id}`);
+  }
+}
+
+export async function updateAccountBalance(
+  ownerId: string,
+  accountId: string,
+  balanceDollars: number,
+  existingAccounts: Account[]
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const balanceCents = Math.round(Math.abs(balanceDollars) * 100);
+  try {
+    await updateDoc(doc(db, 'accounts', accountId), {
+      balanceCents,
+      lastSyncedAt: nowIso,
+      updatedAt: nowIso,
+    });
+    const updated = existingAccounts.map((a) =>
+      a.id === accountId ? { ...a, balanceCents, updatedAt: nowIso } : a
+    );
+    await recordClientSnapshot(ownerId, updated);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `accounts/${accountId}`);
+  }
+}
+
+export async function deleteAccount(accountId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'accounts', accountId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `accounts/${accountId}`);
+  }
+}
+
+export async function importCsvTransactions(
+  ownerId: string,
+  accountId: string,
+  rows: ParsedCsvRow[],
+  rules: CategorizationRule[],
+  existingTransactions: Transaction[]
+): Promise<{ imported: number; skippedDuplicates: number }> {
+  const nowIso = new Date().toISOString();
+  const existingFingerprints = new Set(
+    existingTransactions.map(
+      (t) => `${t.accountId}|${t.date}|${t.amountCents}|${t.rawName.toUpperCase()}`
+    )
+  );
+
+  let imported = 0;
+  let skippedDuplicates = 0;
+
+  // Chunk into batches of 400 (Firestore max 500 per batch)
+  for (let i = 0; i < rows.length; i += 400) {
+    const chunk = rows.slice(i, i + 400);
+    const batch = writeBatch(db);
+    let ops = 0;
+
+    for (const row of chunk) {
+      const fp = `${accountId}|${row.date}|${row.amountCents}|${row.rawName.toUpperCase()}`;
+      if (existingFingerprints.has(fp)) {
+        skippedDuplicates++;
+        continue;
+      }
+      existingFingerprints.add(fp);
+
+      const upperHay = `${row.merchant} ${row.rawName}`.toUpperCase();
+      const matchedRule = rules.find((r) => upperHay.includes(r.pattern.toUpperCase()));
+      const type: TxType = matchedRule
+        ? matchedRule.setType
+        : row.amountCents > 0
+          ? 'income'
+          : 'expense';
+      const categoryId = matchedRule
+        ? matchedRule.setCategoryId
+        : type === 'income'
+          ? 'salary'
+          : 'uncategorized';
+
+      const id = `${ownerId}_csv_${Date.now()}_${i}_${ops}`;
+      batch.set(doc(db, 'transactions', id), {
+        ownerId,
+        accountId,
+        date: row.date,
+        monthKey: row.date.slice(0, 7) || getCurrentMonthKey(),
+        merchant: row.merchant,
+        rawName: row.rawName,
+        type,
+        categoryId,
+        amountCents: row.amountCents,
+        pending: false,
+        reviewed: Boolean(matchedRule),
+        userModified: false,
+        isSplit: false,
+        notes: 'Imported via CSV',
+        updatedAt: nowIso,
+      });
+      ops++;
+      imported++;
+    }
+
+    if (ops > 0) {
+      try {
+        await batch.commit();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, 'transactions');
+      }
+    }
+  }
+
+  return { imported, skippedDuplicates };
+}

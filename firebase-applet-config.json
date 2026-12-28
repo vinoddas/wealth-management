@@ -1,0 +1,11 @@
+{
+  "apiKey": "AIzaSyBc9aUvWUSwSa5ouF_FFE9hu1nxn8dFpmY",
+  "appId": "1:629233353775:web:f4025da455ddab657b72da",
+  "authDomain": "lucky-forcaster-mm2sj.firebaseapp.com",
+  "messagingSenderId": "629233353775",
+  "projectId": "lucky-forcaster-mm2sj",
+  "projectNumber": "629233353775",
+  "storageBucket": "lucky-forcaster-mm2sj.firebasestorage.app",
+  "version": "2",
+  "firestoreDatabaseId": "meridian-db"
+}
