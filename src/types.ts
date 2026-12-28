@@ -69,10 +69,18 @@ export interface MonthlyBudget {
   updatedAt: string;
 }
 
+export type RuleMatchType = 'exact' | 'starts_with' | 'contains';
+export type RuleAmountDirection = 'any' | 'outflow' | 'inflow';
+
 export interface CategorizationRule {
   id: string;
   ownerId: string;
   pattern: string;
+  matchType?: RuleMatchType;
+  accountId?: string;
+  direction?: RuleAmountDirection;
+  minAmountCents?: number;
+  maxAmountCents?: number;
   setCategoryId: string;
   setType: TxType;
   appliedCount: number;

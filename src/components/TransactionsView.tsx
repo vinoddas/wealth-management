@@ -58,8 +58,8 @@ interface TransactionsViewProps {
     notes: string;
   }) => void;
   onImportCsv: (accountId: string, rows: ParsedCsvRow[]) => Promise<void>;
-  onDeleteRule: (ruleId: string) => void;
   onCleanupOrphans: () => Promise<void>;
+  onOpenRules: () => void;
   onOpenCategories?: (options: OpenCategoriesOptions) => void;
 }
 
@@ -82,8 +82,8 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
   onSplitTx,
   onAddManualTx,
   onImportCsv,
-  onDeleteRule,
   onCleanupOrphans,
+  onOpenRules,
   onOpenCategories,
 }) => {
   const [search, setSearch] = useState('');
@@ -120,12 +120,9 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
   const [csvText, setCsvText] = useState('');
   const [csvBusy, setCsvBusy] = useState(false);
 
-  const [showRulesModal, setShowRulesModal] = useState(false);
-
   useEscapeKey(Boolean(splitTarget), () => setSplitTarget(null));
   useEscapeKey(showManualModal, () => setShowManualModal(false));
   useEscapeKey(showCsvModal, () => setShowCsvModal(false));
-  useEscapeKey(showRulesModal, () => setShowRulesModal(false));
 
   const accountMap = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
   const categoryMap = useMemo(() => new Map(categories.map((c) => [c.slug, c])), [categories]);
@@ -249,10 +246,10 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
             </button>
           )}
           <button
-            onClick={() => setShowRulesModal(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-theme surface-card hover:opacity-90 cursor-pointer"
+            onClick={onOpenRules}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-theme surface-card hover:border-[var(--primary)] cursor-pointer transition"
           >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--primary)]" />
             Rules ({rules.length})
           </button>
           <button
@@ -999,71 +996,6 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
               >
                 {csvBusy ? 'Importing...' : `Import ${csvPreviewRows.length} Rows`}
               </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Rules Modal */}
-      {showRulesModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60"
-          onClick={() => setShowRulesModal(false)}
-        >
-          <div
-            className="surface-card border rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden max-h-[85vh] flex flex-col"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="p-4 border-b border-theme flex items-center justify-between">
-              <div>
-                <h3 className="font-semibold text-base">Auto-Categorization Rules</h3>
-                <p className="text-xs text-muted">
-                  Applied automatically on new bank syncs and CSV imports
-                </p>
-              </div>
-              <button
-                onClick={() => setShowRulesModal(false)}
-                className="text-muted hover:text-fg cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="p-4 space-y-2 overflow-y-auto text-xs">
-              {rules.length === 0 ? (
-                <div className="py-8 text-center text-muted">
-                  No rules yet. Change any transaction's category and click{' '}
-                  <strong>"Always apply"</strong> in the confirmation banner to create one.
-                </div>
-              ) : (
-                rules.map((r) => (
-                  <div
-                    key={r.id}
-                    className="p-3 rounded-xl surface-bg border border-theme flex items-center justify-between gap-2"
-                  >
-                    <div>
-                      <div>
-                        If merchant contains{' '}
-                        <code className="px-1.5 py-0.5 rounded surface-card border border-theme">
-                          {r.pattern}
-                        </code>
-                      </div>
-                      <div className="text-muted mt-1">
-                        → Set{' '}
-                        <strong className="text-fg">
-                          {categoryMap.get(r.setCategoryId)?.name || r.setCategoryId}
-                        </strong>{' '}
-                        ({r.setType}) · Matched {r.appliedCount}x
-                      </div>
-                    </div>
-                    <button
-                      onClick={() => onDeleteRule(r.id)}
-                      className="text-[var(--error)] hover:underline cursor-pointer shrink-0"
-                    >
-                      Delete
-                    </button>
-                  </div>
-                ))
-              )}
             </div>
           </div>
         </div>

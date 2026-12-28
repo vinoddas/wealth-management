@@ -181,10 +181,18 @@ service cloud.firestore {
           'ownerId', 'pattern', 'setCategoryId', 'setType', 'appliedCount', 'createdAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'pattern', 'setCategoryId', 'setType', 'appliedCount', 'createdAt'
+          'ownerId', 'pattern', 'matchType', 'accountId', 'direction',
+          'minAmountCents', 'maxAmountCents',
+          'setCategoryId', 'setType', 'appliedCount', 'createdAt'
         ])
         && isNonEmptyString(data.ownerId, 128)
         && isNonEmptyString(data.pattern, 120)
+        && (!('matchType' in data) || (data.matchType is string && data.matchType in ['exact', 'starts_with', 'contains']))
+        && isOptionalString(data, 'accountId', 128)
+        && (!('direction' in data) || (data.direction is string && data.direction in ['any', 'outflow', 'inflow']))
+        && (!('minAmountCents' in data) || (data.minAmountCents is int && data.minAmountCents >= 0 && data.minAmountCents <= 100000000000))
+        && (!('maxAmountCents' in data) || (data.maxAmountCents is int && data.maxAmountCents >= 0 && data.maxAmountCents <= 100000000000))
+        && (!('minAmountCents' in data) || !('maxAmountCents' in data) || data.minAmountCents <= data.maxAmountCents)
         && isNonEmptyString(data.setCategoryId, 64)
         && isValidTxType(data.setType)
         && data.appliedCount is int && data.appliedCount >= 0 && data.appliedCount <= 1000000

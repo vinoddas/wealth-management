@@ -45,7 +45,6 @@ import {
   bulkUpdateTransactions,
   clearUserCollections,
   createCustomCategory,
-  createRuleAndBackfill,
   deleteAccount,
   deleteCategoryAndReassign,
   deleteHistoricalSnapshot,
@@ -56,12 +55,14 @@ import {
   importCsvTransactions,
   saveBudgetTarget,
   saveHistoricalSnapshot,
+  saveRuleAndBackfill,
   seedSamplePortfolio,
   splitTransaction,
   updateAccountBalance,
   updateCategory,
   updateTransaction,
 } from './services/financeStore';
+import { matchesRule, type RuleInput } from './data/ruleMatcher';
 import { OverviewView } from './components/OverviewView';
 import { TransactionsView, type QuickFilter } from './components/TransactionsView';
 import { BudgetsView } from './components/BudgetsView';
@@ -70,6 +71,7 @@ import { SettingsView } from './components/SettingsView';
 import { ShareModal, type SharedMember } from './components/ShareModal';
 import { CategoriesModal, type CategoryInput } from './components/CategoriesModal';
 import { type OpenCategoriesOptions } from './components/CategorySelect';
+import { RulesModal, type RuleDraft } from './components/RulesModal';
 import { MonthlySummaryModal } from './components/MonthlySummaryModal';
 import { AlertsModal } from './components/AlertsModal';
 import { useEscapeKey } from './hooks/useEscapeKey';
@@ -171,9 +173,16 @@ export function App() {
   const [liveSnapshots, setLiveSnapshots] = useState<NetWorthSnapshot[]>([]);
   const [plaidStatus, setPlaidStatus] = useState<PlaidStatusResponse | null>(null);
 
+  const [rulesModal, setRulesModal] = useState<{ open: boolean; draft: RuleDraft | null }>({
+    open: false,
+    draft: null,
+  });
+
   // Rule prompt toast after inline category/type edit
   const [rulePrompt, setRulePrompt] = useState<{
     merchant: string;
+    accountId: string;
+    amountCents: number;
     categoryId: string;
     categoryName: string;
     type: TxType;
@@ -494,6 +503,8 @@ export function App() {
     const catId = patch.categoryId || tx.categoryId;
     setRulePrompt({
       merchant: tx.merchant,
+      accountId: tx.accountId,
+      amountCents: tx.amountCents,
       categoryId: catId,
       categoryName: categoryMap.get(catId)?.name || catId,
       type: newType,
@@ -511,6 +522,8 @@ export function App() {
     await updateTransaction(tx.id, patch);
     setRulePrompt({
       merchant: tx.merchant,
+      accountId: tx.accountId,
+      amountCents: tx.amountCents,
       categoryId,
       categoryName: cat?.name || categoryId,
       type: nextType,
@@ -582,20 +595,52 @@ export function App() {
     );
   }
 
-  async function handleCreateRuleFromPrompt() {
-    if (!rulePrompt) return;
+  async function handleSaveRule(
+    input: RuleInput,
+    options: { editRuleId?: string; applyToExisting: boolean }
+  ) {
     const ownerUid = requireEditAccess();
     if (!ownerUid) return;
-    const count = await createRuleAndBackfill(
+    const { matchedCount } = await saveRuleAndBackfill(
       ownerUid,
-      rulePrompt.merchant,
-      rulePrompt.categoryId,
-      rulePrompt.type,
+      input,
       liveTransactions,
-      liveRules
+      liveRules,
+      options
+    );
+    flashStatus(
+      options.applyToExisting
+        ? `Rule saved and applied to ${matchedCount} matching transaction${matchedCount === 1 ? '' : 's'}.`
+        : 'Rule saved for future synced transactions.'
+    );
+  }
+
+  async function handleCreateRuleFromPrompt() {
+    if (!rulePrompt) return;
+    await handleSaveRule(
+      {
+        pattern: rulePrompt.merchant,
+        matchType: 'exact',
+        setCategoryId: rulePrompt.categoryId,
+        setType: rulePrompt.type,
+      },
+      { applyToExisting: true }
     );
     setRulePrompt(null);
-    flashStatus(`Rule saved and applied to ${count} matching transaction${count === 1 ? '' : 's'}.`);
+  }
+
+  function handleCustomizeRuleFromPrompt() {
+    if (!rulePrompt) return;
+    const draft: RuleDraft = {
+      pattern: rulePrompt.merchant,
+      matchType: 'exact',
+      accountId: rulePrompt.accountId,
+      direction: rulePrompt.amountCents < 0 ? 'outflow' : rulePrompt.amountCents > 0 ? 'inflow' : 'any',
+      setCategoryId: rulePrompt.categoryId,
+      setType: rulePrompt.type,
+    };
+    setRulePrompt(null);
+    setRulesModal({ open: true, draft });
   }
 
   async function handleSync(connectionId?: string) {
@@ -1514,11 +1559,7 @@ export function App() {
             onSplitTx={handleSplitTx}
             onAddManualTx={handleAddManualTx}
             onImportCsv={handleImportCsv}
-            onDeleteRule={async (ruleId) => {
-              if (!requireEditAccess()) return;
-              await deleteRule(ruleId);
-              flashStatus('Rule removed.');
-            }}
+            onOpenRules={() => setRulesModal({ open: true, draft: null })}
             onCleanupOrphans={async () => {
               if (!isOwner) {
                 flashStatus('Only the workspace owner can clean up bank connections.');
@@ -1677,31 +1718,42 @@ export function App() {
       </main>
 
       {/* Auto-Categorization Rule Toast */}
-      {rulePrompt && (
-        <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-xl">
-          <div className="surface-card border border-[var(--primary)] shadow-2xl rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
-            <div className="min-w-0 flex-1">
-              Updated <strong>{rulePrompt.merchant}</strong> →{' '}
-              <span className="font-semibold">{rulePrompt.categoryName}</span> ({rulePrompt.type}).
-              Auto-apply to future &amp; past matches?
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                onClick={handleCreateRuleFromPrompt}
-                className="px-3 py-1.5 rounded-lg font-medium bg-[var(--primary)] text-[var(--primary-fg)] cursor-pointer"
-              >
-                Always apply to &ldquo;{rulePrompt.merchant}&rdquo;
-              </button>
-              <button
-                onClick={() => setRulePrompt(null)}
-                className="px-2 py-1 text-muted hover:text-fg cursor-pointer"
-              >
-                Dismiss
-              </button>
+      {rulePrompt && (() => {
+        const exactCount = liveTransactions.filter((t) =>
+          matchesRule({ pattern: rulePrompt.merchant, matchType: 'exact' }, t)
+        ).length;
+        return (
+          <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-2xl">
+            <div className="surface-card border border-[var(--primary)] shadow-2xl rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="min-w-0 flex-1">
+                Updated <strong>{rulePrompt.merchant}</strong> →{' '}
+                <span className="font-semibold">{rulePrompt.categoryName}</span> ({rulePrompt.type}).
+                Create an exact-match rule or tighten by account &amp; amount?
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  onClick={handleCreateRuleFromPrompt}
+                  className="px-3 py-1.5 rounded-lg font-medium bg-[var(--primary)] text-[var(--primary-fg)] hover:opacity-90 cursor-pointer"
+                >
+                  Apply to exact &ldquo;{rulePrompt.merchant}&rdquo; ({exactCount})
+                </button>
+                <button
+                  onClick={handleCustomizeRuleFromPrompt}
+                  className="px-3 py-1.5 rounded-lg font-medium border border-theme surface-bg hover:border-[var(--primary)] cursor-pointer"
+                >
+                  Customize Rule...
+                </button>
+                <button
+                  onClick={() => setRulePrompt(null)}
+                  className="px-2 py-1 text-muted hover:text-fg cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Bottom-Right Floating Account Badge & Quick Menu */}
       <div className="fixed bottom-4 right-4 z-30 flex flex-col items-end gap-2">
@@ -1881,6 +1933,25 @@ export function App() {
         onClose={() => setSummaryModal((prev) => ({ ...prev, open: false }))}
         onOpenSettings={() => setActiveTab('settings')}
         onStatusMessage={flashStatus}
+      />
+
+      {/* Auto-Categorization Rules Modal */}
+      <RulesModal
+        open={rulesModal.open}
+        initialDraft={rulesModal.draft}
+        accounts={liveAccounts}
+        categories={categories}
+        transactions={liveTransactions}
+        rules={liveRules}
+        canEdit={canEdit}
+        onClose={() => setRulesModal({ open: false, draft: null })}
+        onSaveRule={handleSaveRule}
+        onDeleteRule={async (ruleId) => {
+          if (!requireEditAccess()) return;
+          await deleteRule(ruleId);
+          flashStatus('Rule removed.');
+        }}
+        onOpenCategories={openCategoriesModal}
       />
 
       {/* Categories Manager Modal */}

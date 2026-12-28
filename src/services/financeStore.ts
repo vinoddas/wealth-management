@@ -18,6 +18,12 @@ import {
   getCurrentMonthKey,
   type ParsedCsvRow,
 } from '../data/defaults';
+import {
+  findBestMatchingRule,
+  matchesRule,
+  resolveRuleMatchType,
+  type RuleInput,
+} from '../data/ruleMatcher';
 import type {
   Account,
   AccountGroup,
@@ -229,55 +235,98 @@ export async function splitTransaction(
   }
 }
 
-export async function createRuleAndBackfill(
+export async function saveRuleAndBackfill(
   ownerId: string,
-  pattern: string,
-  setCategoryId: string,
-  setType: TxType,
+  input: RuleInput,
   transactions: Transaction[],
-  existingRules: CategorizationRule[]
-): Promise<number> {
-  const normalized = pattern.trim().toUpperCase().slice(0, 120);
-  if (!normalized) return 0;
-  const nowIso = new Date().toISOString();
+  existingRules: CategorizationRule[],
+  options: { editRuleId?: string; applyToExisting?: boolean } = {}
+): Promise<{ matchedCount: number; ruleId: string }> {
+  const normalized = input.pattern.trim().toUpperCase().slice(0, 120);
+  if (!normalized) return { matchedCount: 0, ruleId: '' };
 
-  const matches = transactions.filter(
-    (t) =>
-      t.merchant.toUpperCase().includes(normalized) ||
-      t.rawName.toUpperCase().includes(normalized)
-  );
+  const matchType = input.matchType || 'exact';
+  const accountId = (input.accountId || '').trim();
+  const direction = input.direction || 'any';
+  const minAmountCents =
+    typeof input.minAmountCents === 'number' && Number.isFinite(input.minAmountCents)
+      ? Math.max(0, Math.round(input.minAmountCents))
+      : undefined;
+  const maxAmountCents =
+    typeof input.maxAmountCents === 'number' && Number.isFinite(input.maxAmountCents)
+      ? Math.max(0, Math.round(input.maxAmountCents))
+      : undefined;
+
+  const criteria = {
+    pattern: normalized,
+    matchType,
+    ...(accountId ? { accountId } : {}),
+    ...(direction !== 'any' ? { direction } : {}),
+    ...(minAmountCents !== undefined ? { minAmountCents } : {}),
+    ...(maxAmountCents !== undefined ? { maxAmountCents } : {}),
+  };
+
+  const nowIso = new Date().toISOString();
+  const matches = transactions.filter((t) => matchesRule(criteria, t));
+  const shouldApply = options.applyToExisting !== false;
+
+  // Locate existing rule either by explicit editRuleId or identical criteria fingerprint
+  const existing = options.editRuleId
+    ? existingRules.find((r) => r.id === options.editRuleId)
+    : existingRules.find(
+        (r) =>
+          r.pattern.trim().toUpperCase() === normalized &&
+          resolveRuleMatchType(r) === matchType &&
+          (r.accountId || '') === accountId &&
+          (r.direction || 'any') === direction &&
+          r.minAmountCents === minAmountCents &&
+          r.maxAmountCents === maxAmountCents
+      );
+
+  const ruleId = existing ? existing.id : `${ownerId}_rule_${Date.now()}`;
+  const ruleDocData: Record<string, unknown> = {
+    ownerId,
+    pattern: normalized,
+    matchType,
+    setCategoryId: input.setCategoryId,
+    setType: input.setType,
+    appliedCount: shouldApply ? matches.length : existing?.appliedCount || 0,
+    createdAt: existing?.createdAt || nowIso,
+  };
+  if (accountId) ruleDocData.accountId = accountId;
+  if (direction !== 'any') ruleDocData.direction = direction;
+  if (minAmountCents !== undefined) ruleDocData.minAmountCents = minAmountCents;
+  if (maxAmountCents !== undefined) ruleDocData.maxAmountCents = maxAmountCents;
 
   try {
-    const batch = writeBatch(db);
-    for (const tx of matches) {
-      const amountCents =
-        setType === 'income'
-          ? Math.abs(tx.amountCents)
-          : setType === 'expense'
-            ? -Math.abs(tx.amountCents)
-            : tx.amountCents;
-      batch.update(doc(db, 'transactions', tx.id), {
-        categoryId: setCategoryId,
-        type: setType,
-        amountCents,
-        reviewed: true,
-        userModified: true,
-        updatedAt: nowIso,
-      });
+    // Save/replace the rule doc cleanly (setDoc overwrites removed optional fields)
+    await setDoc(doc(db, 'rules', ruleId), ruleDocData);
+
+    // Backfill matching transactions in batches of 400
+    if (shouldApply && matches.length > 0) {
+      for (let i = 0; i < matches.length; i += 400) {
+        const batch = writeBatch(db);
+        for (const tx of matches.slice(i, i + 400)) {
+          const amountCents =
+            input.setType === 'income'
+              ? Math.abs(tx.amountCents)
+              : input.setType === 'expense'
+                ? -Math.abs(tx.amountCents)
+                : tx.amountCents;
+          batch.update(doc(db, 'transactions', tx.id), {
+            categoryId: input.setCategoryId,
+            type: input.setType,
+            amountCents,
+            reviewed: true,
+            userModified: true,
+            updatedAt: nowIso,
+          });
+        }
+        await batch.commit();
+      }
     }
 
-    const existing = existingRules.find((r) => r.pattern.toUpperCase() === normalized);
-    const ruleId = existing ? existing.id : `${ownerId}_rule_${Date.now()}`;
-    batch.set(doc(db, 'rules', ruleId), {
-      ownerId,
-      pattern: normalized,
-      setCategoryId,
-      setType,
-      appliedCount: matches.length,
-      createdAt: existing?.createdAt || nowIso,
-    });
-    await batch.commit();
-    return matches.length;
+    return { matchedCount: shouldApply ? matches.length : 0, ruleId };
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, 'rules');
   }
@@ -599,8 +648,12 @@ export async function importCsvTransactions(
       }
       existingFingerprints.add(fp);
 
-      const upperHay = `${row.merchant} ${row.rawName}`.toUpperCase();
-      const matchedRule = rules.find((r) => upperHay.includes(r.pattern.toUpperCase()));
+      const matchedRule = findBestMatchingRule(rules, {
+        merchant: row.merchant,
+        rawName: row.rawName,
+        accountId,
+        amountCents: row.amountCents,
+      });
       const type: TxType = matchedRule
         ? matchedRule.setType
         : row.amountCents > 0

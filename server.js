@@ -251,6 +251,66 @@ async function deleteDocRefsInBatches(refs) {
   }
 }
 
+function resolveServerRuleMatchType(rule) {
+  if (
+    rule?.matchType === 'exact' ||
+    rule?.matchType === 'starts_with' ||
+    rule?.matchType === 'contains'
+  ) {
+    return rule.matchType;
+  }
+  return 'contains';
+}
+
+function matchesServerRule(rule, tx) {
+  const pattern = String(rule?.pattern || '').trim().toUpperCase();
+  if (!pattern) return false;
+  const merchant = String(tx?.merchant || '').trim().toUpperCase();
+  const rawName = String(tx?.rawName || '').trim().toUpperCase();
+  const matchType = resolveServerRuleMatchType(rule);
+
+  let textMatched = false;
+  if (matchType === 'exact') {
+    textMatched = merchant === pattern || rawName === pattern;
+  } else if (matchType === 'starts_with') {
+    textMatched = merchant.startsWith(pattern) || rawName.startsWith(pattern);
+  } else {
+    textMatched = merchant.includes(pattern) || rawName.includes(pattern);
+  }
+  if (!textMatched) return false;
+
+  if (rule.accountId && tx.accountId !== rule.accountId) return false;
+  const dir = rule.direction || 'any';
+  if (dir === 'outflow' && tx.amountCents >= 0) return false;
+  if (dir === 'inflow' && tx.amountCents <= 0) return false;
+
+  const absCents = Math.abs(Number(tx.amountCents || 0));
+  if (typeof rule.minAmountCents === 'number' && absCents < rule.minAmountCents) return false;
+  if (typeof rule.maxAmountCents === 'number' && absCents > rule.maxAmountCents) return false;
+
+  return true;
+}
+
+function findBestServerRule(rules, tx) {
+  let best = null;
+  let bestScore = -1;
+  for (const r of rules) {
+    if (!matchesServerRule(r, tx)) continue;
+    const mt = resolveServerRuleMatchType(r);
+    let score = mt === 'exact' ? 1000 : mt === 'starts_with' ? 500 : 100;
+    if (r.accountId) score += 200;
+    if (r.direction && r.direction !== 'any') score += 60;
+    if (typeof r.minAmountCents === 'number') score += 40;
+    if (typeof r.maxAmountCents === 'number') score += 40;
+    score += Math.min(120, String(r.pattern || '').trim().length);
+    if (score > bestScore) {
+      bestScore = score;
+      best = r;
+    }
+  }
+  return best;
+}
+
 async function syncPlaidConnection(ownerId, connectionDoc, options = {}) {
   if (activeSyncs.has(connectionDoc.id)) {
     return activeSyncs.get(connectionDoc.id);
@@ -454,8 +514,12 @@ async function runPlaidConnectionSync(ownerId, connectionDoc, { forceRefresh = f
       userModified = true;
       notes = inherited.notes || '';
     } else {
-      const upperHay = `${defaultMerchant} ${rawName}`.toUpperCase();
-      const matchedRule = rules.find((r) => r.pattern && upperHay.includes(r.pattern.toUpperCase()));
+      const matchedRule = findBestServerRule(rules, {
+        merchant: defaultMerchant,
+        rawName,
+        accountId: accountDocId,
+        amountCents: normalizedCents,
+      });
       if (matchedRule) {
         categoryId = matchedRule.setCategoryId;
         type = matchedRule.setType;
