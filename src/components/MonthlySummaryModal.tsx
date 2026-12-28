@@ -24,6 +24,7 @@ interface MonthlySummaryModalProps {
   open: boolean;
   initialTab?: 'preview' | 'settings';
   onClose: () => void;
+  onOpenSettings?: () => void;
   onStatusMessage?: (msg: string) => void;
 }
 
@@ -42,6 +43,7 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
   open,
   initialTab = 'preview',
   onClose,
+  onOpenSettings,
   onStatusMessage,
 }) => {
   const [tab, setTab] = useState<'preview' | 'settings'>(initialTab);
@@ -203,38 +205,27 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
               <Mail className="w-4 h-4" />
             </div>
             <div className="min-w-0">
-              <h3 className="font-semibold text-base leading-tight">Monthly Wealth Summaries</h3>
+              <h3 className="font-semibold text-base leading-tight">Monthly Wealth Summary</h3>
               <p className="text-xs text-muted truncate">
-                Income vs. expense gap, wealth growth, &amp; personal email preferences
+                Income vs. expense gap, wealth growth, &amp; top spending categories
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <div className="inline-flex items-center p-1 rounded-lg surface-bg border border-theme">
+            {onOpenSettings ? (
               <button
-                onClick={() => setTab('preview')}
-                className={`px-2.5 py-1 rounded-md text-xs cursor-pointer transition ${
-                  tab === 'preview'
-                    ? 'bg-[var(--primary)] text-[var(--primary-fg)] font-semibold'
-                    : 'text-muted hover:text-fg font-medium'
-                }`}
+                onClick={() => {
+                  onClose();
+                  onOpenSettings();
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-theme surface-bg hover:border-[var(--primary)] cursor-pointer transition"
               >
-                Summary
-              </button>
-              <button
-                onClick={() => setTab('settings')}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs cursor-pointer transition ${
-                  tab === 'settings'
-                    ? 'bg-[var(--primary)] text-[var(--primary-fg)] font-semibold'
-                    : 'text-muted hover:text-fg font-medium'
-                }`}
-              >
-                <Settings2 className="w-3 h-3" />
+                <Settings2 className="w-3.5 h-3.5 text-[var(--primary)]" />
                 Email Settings
                 {settings && (
                   <span
-                    className={`ml-0.5 px-1.5 py-0.2 rounded-full text-[10px] font-semibold ${
+                    className={`px-1.5 py-0.2 rounded-full text-[10px] font-semibold ${
                       settings.myEnabled
                         ? 'bg-[var(--success)] text-white'
                         : 'bg-[var(--border)] text-muted'
@@ -244,7 +235,31 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
                   </span>
                 )}
               </button>
-            </div>
+            ) : (
+              <div className="inline-flex items-center p-1 rounded-lg surface-bg border border-theme">
+                <button
+                  onClick={() => setTab('preview')}
+                  className={`px-2.5 py-1 rounded-md text-xs cursor-pointer transition ${
+                    tab === 'preview'
+                      ? 'bg-[var(--primary)] text-[var(--primary-fg)] font-semibold'
+                      : 'text-muted hover:text-fg font-medium'
+                  }`}
+                >
+                  Summary
+                </button>
+                <button
+                  onClick={() => setTab('settings')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs cursor-pointer transition ${
+                    tab === 'settings'
+                      ? 'bg-[var(--primary)] text-[var(--primary-fg)] font-semibold'
+                      : 'text-muted hover:text-fg font-medium'
+                  }`}
+                >
+                  <Settings2 className="w-3 h-3" />
+                  Email Settings
+                </button>
+              </div>
+            )}
             <button
               onClick={onClose}
               className="p-1.5 rounded-lg text-muted hover:text-fg cursor-pointer"

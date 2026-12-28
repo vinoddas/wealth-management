@@ -172,10 +172,19 @@ export interface MonthlySummaryMemberStatus {
   lastSentMonthKey: string | null;
 }
 
+export interface MonthlySummaryEmailSections {
+  wealthGrowth: boolean;
+  assetBreakdown: boolean;
+  cashFlowGap: boolean;
+  topCategories: boolean;
+  needsReview: boolean;
+}
+
 export interface MonthlySummarySettings {
   myEmail: string;
   myEnabled: boolean;
   myLastSentMonthKey: string | null;
+  mySections: MonthlySummaryEmailSections;
   sendDayOfMonth: number;
   emailConfigured: boolean;
   senderEmail: string;
@@ -183,4 +192,4 @@ export interface MonthlySummarySettings {
   memberStatuses?: MonthlySummaryMemberStatus[];
 }
 
-export type ActiveTab = 'overview' | 'transactions' | 'budgets' | 'accounts';
+export type ActiveTab = 'overview' | 'transactions' | 'budgets' | 'accounts' | 'settings';

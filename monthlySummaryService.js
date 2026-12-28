@@ -83,6 +83,27 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+export const DEFAULT_EMAIL_SECTIONS = {
+  wealthGrowth: true,
+  assetBreakdown: true,
+  cashFlowGap: true,
+  topCategories: true,
+  needsReview: true,
+};
+
+export function normalizeMemberSections(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_EMAIL_SECTIONS };
+  }
+  return {
+    wealthGrowth: raw.wealthGrowth !== undefined ? Boolean(raw.wealthGrowth) : true,
+    assetBreakdown: raw.assetBreakdown !== undefined ? Boolean(raw.assetBreakdown) : true,
+    cashFlowGap: raw.cashFlowGap !== undefined ? Boolean(raw.cashFlowGap) : true,
+    topCategories: raw.topCategories !== undefined ? Boolean(raw.topCategories) : true,
+    needsReview: raw.needsReview !== undefined ? Boolean(raw.needsReview) : true,
+  };
+}
+
 export function normalizeSummaryConfig(raw) {
   const rawDay = Number(raw?.sendDayOfMonth);
   const sendDayOfMonth = Number.isInteger(rawDay) && rawDay >= 1 && rawDay <= 5 ? rawDay : 2;
@@ -97,6 +118,7 @@ export function normalizeSummaryConfig(raw) {
       email,
       enabled: Boolean(item?.enabled),
       lastSentMonthKey: item?.lastSentMonthKey ? String(item.lastSentMonthKey) : null,
+      sections: normalizeMemberSections(item?.sections),
     });
   }
   return { sendDayOfMonth, memberPrefs };
@@ -347,7 +369,8 @@ export function buildSummaryEmailSubject(summary) {
   return `Sampat — ${summary.monthLabel} Wealth Summary · Net Worth ${nw}${momPart}`;
 }
 
-export function renderMonthlySummaryEmailHtml(summary) {
+export function renderMonthlySummaryEmailHtml(summary, rawSections) {
+  const sec = normalizeMemberSections(rawSections);
   const w = summary.wealth;
   const cf = summary.cashFlow;
   const isSurplus = cf.netGapCents >= 0;
@@ -387,7 +410,7 @@ export function renderMonthlySummaryEmailHtml(summary) {
   };
 
   const topPill =
-    w.momDeltaCents !== null
+    sec.wealthGrowth && w.momDeltaCents !== null
       ? `<span style="display:inline-block; background-color:${
           w.momDeltaCents >= 0 ? 'rgba(16,185,129,0.18)' : 'rgba(239,68,68,0.2)'
         }; color:${
@@ -397,83 +420,20 @@ export function renderMonthlySummaryEmailHtml(summary) {
         }; font-size:12px; font-weight:600; padding:4px 10px; border-radius:999px;">${fmtSignedUsd(w.momDeltaCents)} MoM</span>`
       : '';
 
-  const categoryRowsHtml =
-    summary.topCategories.length > 0
-      ? summary.topCategories
-          .map((cat, idx) => {
-            const border = idx < summary.topCategories.length - 1 ? 'border-bottom:1px solid #f1f5f9;' : '';
-            const spentStyle = cat.overBudget ? 'color:#dc2626;' : 'color:#0f172a;';
-            const budgetCell =
-              cat.budgetCents > 0
-                ? cat.overBudget
-                  ? `<span style="color:#dc2626; font-size:12px;">${fmtUsd(cat.budgetCents)} (over)</span>`
-                  : `<span style="color:#64748b;">${fmtUsd(cat.budgetCents)}</span>`
-                : `<span style="color:#94a3b8;">—</span>`;
-            return `
-              <tr style="${border}">
-                <td style="padding:10px 14px; font-weight:600; color:#0f172a;">
-                  <span style="display:inline-block; width:8px; height:8px; border-radius:999px; background-color:${escapeHtml(cat.color)}; margin-right:8px;"></span>${escapeHtml(cat.name)}
-                </td>
-                <td align="right" style="padding:10px 14px; font-weight:600; ${spentStyle}">${fmtUsd(cat.spentCents)}</td>
-                <td align="right" style="padding:10px 14px;">${budgetCell}</td>
-              </tr>
-            `;
-          })
-          .join('')
-      : `<tr><td colspan="3" style="padding:14px; text-align:center; color:#64748b; font-size:12px;">No expense transactions recorded in ${escapeHtml(summary.monthLabel)}.</td></tr>`;
-
-  const reviewCalloutHtml =
-    cf.unreviewedCount > 0
-      ? `<div style="background-color:#fffbeb; border:1px solid #fde68a; border-radius:10px; padding:12px 14px; font-size:12px; color:#92400e; margin-bottom:20px;">
-          <strong>${cf.unreviewedCount} transaction${cf.unreviewedCount === 1 ? '' : 's'}</strong> from ${escapeHtml(summary.monthLabel)} still need review or categorization in Sampat.
-        </div>`
-      : `<div style="background-color:#ecfdf5; border:1px solid #a7f3d0; border-radius:10px; padding:12px 14px; font-size:12px; color:#065f46; margin-bottom:20px;">
-          All transactions from ${escapeHtml(summary.monthLabel)} are categorized and reviewed.
-        </div>`;
-
   const ytdLabel = summary.isFullYearEnd ? `${summary.year} Full Year` : `${summary.year} YTD`;
-  const cashFlowSummaryLine =
-    cf.incomeCents > 0
-      ? isSurplus
-        ? `You spent <strong style="color:#0f172a;">${cf.spendRatioPct}%</strong> of your monthly income and retained <strong style="color:#059669;">${fmtUsd(cf.netGapCents)}</strong>.`
-        : `Spending exceeded monthly income by <strong style="color:#dc2626;">${fmtUsd(Math.abs(cf.netGapCents))}</strong> (${cf.spendRatioPct}% of income).`
-      : `Total recorded spending was <strong style="color:#0f172a;">${fmtUsd(cf.expenseCents)}</strong> with no income transactions logged in ${escapeHtml(summary.monthLabel)}.`;
 
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${escapeHtml(buildSummaryEmailSubject(summary))}</title>
-</head>
-<body style="margin:0; padding:0; background-color:#f1f5f9; font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color:#0f172a;">
-  <div style="max-width:600px; margin:0 auto; padding:20px 14px;">
-    <div style="background-color:#ffffff; border:1px solid #e2e8f0; border-radius:16px; overflow:hidden;">
+  const assetBreakdownRowHtml = sec.assetBreakdown
+    ? `<table width="100%" cellpadding="0" cellspacing="0" role="presentation" style="margin-top:14px; border-top:1px solid #e2e8f0; padding-top:12px; font-size:12px;">
+        <tr>
+          <td style="color:#475569;">Cash: <strong style="color:#0f172a;">${fmtUsd(w.cashCents)}</strong></td>
+          <td style="color:#475569; text-align:center;">Investments: <strong style="color:#0f172a;">${fmtUsd(w.investmentsCents)}</strong></td>
+          <td style="color:#475569; text-align:right;">Liabilities: <strong style="color:#dc2626;">${fmtUsd(w.liabilitiesCents)}</strong></td>
+        </tr>
+      </table>`
+    : '';
 
-      <!-- Header -->
-      <div style="background:linear-gradient(135deg, #0f172a 0%, #1e293b 100%); padding:22px 24px; color:#ffffff;">
-        <table width="100%" cellpadding="0" cellspacing="0" role="presentation">
-          <tr>
-            <td style="vertical-align:middle;">
-              <table cellpadding="0" cellspacing="0" role="presentation">
-                <tr>
-                  <td style="width:36px; height:36px; background-color:#2563eb; border-radius:10px; text-align:center; vertical-align:middle; font-weight:800; font-size:18px; color:#ffffff;">S</td>
-                  <td style="padding-left:12px; vertical-align:middle;">
-                    <div style="font-size:16px; font-weight:700; color:#ffffff; line-height:1.2;">Sampat</div>
-                    <div style="font-size:12px; color:#94a3b8; margin-top:2px;">Monthly Wealth Summary · ${escapeHtml(summary.monthLabel)}</div>
-                  </td>
-                </tr>
-              </table>
-            </td>
-            <td style="text-align:right; vertical-align:middle;">${topPill}</td>
-          </tr>
-        </table>
-      </div>
-
-      <!-- Body -->
-      <div style="padding:24px;">
-
-        <!-- Net Worth & Growth -->
+  const wealthSectionHtml = sec.wealthGrowth
+    ? `<!-- Net Worth & Growth -->
         <div style="font-size:11px; font-weight:700; letter-spacing:0.06em; text-transform:uppercase; color:#64748b; margin-bottom:6px;">
           Net Worth &amp; Wealth Growth
         </div>
@@ -493,17 +453,19 @@ export function renderMonthlySummaryEmailHtml(summary) {
               ${renderMetricCol('Year-over-Year', w.yoyDeltaCents, w.yoyPct, true)}
             </tr>
           </table>
+          ${assetBreakdownRowHtml}
+        </div>`
+    : '';
 
-          <table width="100%" cellpadding="0" cellspacing="0" role="presentation" style="margin-top:14px; border-top:1px solid #e2e8f0; padding-top:12px; font-size:12px;">
-            <tr>
-              <td style="color:#475569;">Cash: <strong style="color:#0f172a;">${fmtUsd(w.cashCents)}</strong></td>
-              <td style="color:#475569; text-align:center;">Investments: <strong style="color:#0f172a;">${fmtUsd(w.investmentsCents)}</strong></td>
-              <td style="color:#475569; text-align:right;">Liabilities: <strong style="color:#dc2626;">${fmtUsd(w.liabilitiesCents)}</strong></td>
-            </tr>
-          </table>
-        </div>
+  const cashFlowSummaryLine =
+    cf.incomeCents > 0
+      ? isSurplus
+        ? `You spent <strong style="color:#0f172a;">${cf.spendRatioPct}%</strong> of your monthly income and retained <strong style="color:#059669;">${fmtUsd(cf.netGapCents)}</strong>.`
+        : `Spending exceeded monthly income by <strong style="color:#dc2626;">${fmtUsd(Math.abs(cf.netGapCents))}</strong> (${cf.spendRatioPct}% of income).`
+      : `Total recorded spending was <strong style="color:#0f172a;">${fmtUsd(cf.expenseCents)}</strong> with no income transactions logged in ${escapeHtml(summary.monthLabel)}.`;
 
-        <!-- Income vs Expense Gap -->
+  const cashFlowSectionHtml = sec.cashFlowGap
+    ? `<!-- Income vs Expense Gap -->
         <div style="font-size:11px; font-weight:700; letter-spacing:0.06em; text-transform:uppercase; color:#64748b; margin-bottom:6px;">
           Income vs. Expense Gap · ${escapeHtml(summary.monthLabel)}
         </div>
@@ -549,9 +511,36 @@ export function renderMonthlySummaryEmailHtml(summary) {
           <div style="font-size:12px; color:#64748b; margin-top:12px; padding-top:10px; border-top:1px solid #f1f5f9;">
             ${cashFlowSummaryLine} Transfers (${fmtUsd(cf.transferCents)}) were excluded.
           </div>
-        </div>
+        </div>`
+    : '';
 
-        <!-- Top 5 Spending Categories -->
+  const categoryRowsHtml =
+    summary.topCategories.length > 0
+      ? summary.topCategories
+          .map((cat, idx) => {
+            const border = idx < summary.topCategories.length - 1 ? 'border-bottom:1px solid #f1f5f9;' : '';
+            const spentStyle = cat.overBudget ? 'color:#dc2626;' : 'color:#0f172a;';
+            const budgetCell =
+              cat.budgetCents > 0
+                ? cat.overBudget
+                  ? `<span style="color:#dc2626; font-size:12px;">${fmtUsd(cat.budgetCents)} (over)</span>`
+                  : `<span style="color:#64748b;">${fmtUsd(cat.budgetCents)}</span>`
+                : `<span style="color:#94a3b8;">—</span>`;
+            return `
+              <tr style="${border}">
+                <td style="padding:10px 14px; font-weight:600; color:#0f172a;">
+                  <span style="display:inline-block; width:8px; height:8px; border-radius:999px; background-color:${escapeHtml(cat.color)}; margin-right:8px;"></span>${escapeHtml(cat.name)}
+                </td>
+                <td align="right" style="padding:10px 14px; font-weight:600; ${spentStyle}">${fmtUsd(cat.spentCents)}</td>
+                <td align="right" style="padding:10px 14px;">${budgetCell}</td>
+              </tr>
+            `;
+          })
+          .join('')
+      : `<tr><td colspan="3" style="padding:14px; text-align:center; color:#64748b; font-size:12px;">No expense transactions recorded in ${escapeHtml(summary.monthLabel)}.</td></tr>`;
+
+  const topCategoriesSectionHtml = sec.topCategories
+    ? `<!-- Top 5 Spending Categories -->
         <div style="font-size:11px; font-weight:700; letter-spacing:0.06em; text-transform:uppercase; color:#64748b; margin-bottom:6px;">
           Top Spending Categories
         </div>
@@ -568,8 +557,55 @@ export function renderMonthlySummaryEmailHtml(summary) {
               ${categoryRowsHtml}
             </tbody>
           </table>
-        </div>
+        </div>`
+    : '';
 
+  const reviewCalloutHtml = sec.needsReview
+    ? cf.unreviewedCount > 0
+      ? `<div style="background-color:#fffbeb; border:1px solid #fde68a; border-radius:10px; padding:12px 14px; font-size:12px; color:#92400e; margin-bottom:20px;">
+          <strong>${cf.unreviewedCount} transaction${cf.unreviewedCount === 1 ? '' : 's'}</strong> from ${escapeHtml(summary.monthLabel)} still need review or categorization in Sampat.
+        </div>`
+      : `<div style="background-color:#ecfdf5; border:1px solid #a7f3d0; border-radius:10px; padding:12px 14px; font-size:12px; color:#065f46; margin-bottom:20px;">
+          All transactions from ${escapeHtml(summary.monthLabel)} are categorized and reviewed.
+        </div>`
+    : '';
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(buildSummaryEmailSubject(summary))}</title>
+</head>
+<body style="margin:0; padding:0; background-color:#f1f5f9; font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color:#0f172a;">
+  <div style="max-width:600px; margin:0 auto; padding:20px 14px;">
+    <div style="background-color:#ffffff; border:1px solid #e2e8f0; border-radius:16px; overflow:hidden;">
+
+      <!-- Header -->
+      <div style="background:linear-gradient(135deg, #0f172a 0%, #1e293b 100%); padding:22px 24px; color:#ffffff;">
+        <table width="100%" cellpadding="0" cellspacing="0" role="presentation">
+          <tr>
+            <td style="vertical-align:middle;">
+              <table cellpadding="0" cellspacing="0" role="presentation">
+                <tr>
+                  <td style="width:36px; height:36px; background-color:#2563eb; border-radius:10px; text-align:center; vertical-align:middle; font-weight:800; font-size:18px; color:#ffffff;">S</td>
+                  <td style="padding-left:12px; vertical-align:middle;">
+                    <div style="font-size:16px; font-weight:700; color:#ffffff; line-height:1.2;">Sampat</div>
+                    <div style="font-size:12px; color:#94a3b8; margin-top:2px;">Monthly Wealth Summary · ${escapeHtml(summary.monthLabel)}</div>
+                  </td>
+                </tr>
+              </table>
+            </td>
+            <td style="text-align:right; vertical-align:middle;">${topPill}</td>
+          </tr>
+        </table>
+      </div>
+
+      <!-- Body -->
+      <div style="padding:24px;">
+        ${wealthSectionHtml}
+        ${cashFlowSectionHtml}
+        ${topCategoriesSectionHtml}
         ${reviewCalloutHtml}
 
         <div style="text-align:center;">
@@ -582,7 +618,7 @@ export function renderMonthlySummaryEmailHtml(summary) {
       <!-- Footer -->
       <div style="background-color:#f8fafc; border-top:1px solid #e2e8f0; padding:16px 24px; text-align:center; font-size:12px; color:#64748b; line-height:1.5;">
         You're receiving this because you opted in to monthly wealth summaries in <strong>Sampat</strong>.<br />
-        Manage or turn off your email preference anytime under <strong>Account &rarr; Monthly Summaries</strong> at
+        Customize sections or turn off emails anytime under <strong>Settings &rarr; Email Summaries</strong> at
         <a href="${escapeHtml(APP_PUBLIC_URL)}" target="_blank" rel="noopener noreferrer" style="color:#2563eb; text-decoration:none;">${escapeHtml(APP_PUBLIC_URL.replace(/^https?:\/\//, ''))}</a>.
       </div>
     </div>
@@ -591,33 +627,61 @@ export function renderMonthlySummaryEmailHtml(summary) {
 </html>`;
 }
 
-export function renderMonthlySummaryText(summary) {
+export function renderMonthlySummaryText(summary, rawSections) {
+  const sec = normalizeMemberSections(rawSections);
   const w = summary.wealth;
   const cf = summary.cashFlow;
-  const lines = [
-    `Sampat — Monthly Wealth Summary (${summary.monthLabel})`,
-    '',
-    `Ending Net Worth: ${fmtUsd(w.endingNetWorthCents)} (Assets ${fmtUsd(w.assetsCents)} - Liabilities ${fmtUsd(w.liabilitiesCents)})`,
-    `Month-over-Month: ${w.momDeltaCents !== null ? `${fmtSignedUsd(w.momDeltaCents)}${w.momPct !== null ? ` (${fmtSignedPct(w.momPct)})` : ''}` : 'Baseline'}`,
-    `YTD Growth: ${w.ytdDeltaCents !== null ? `${fmtSignedUsd(w.ytdDeltaCents)}${w.ytdPct !== null ? ` (${fmtSignedPct(w.ytdPct)})` : ''}` : 'Baseline'}`,
-    `Year-over-Year: ${w.yoyDeltaCents !== null ? `${fmtSignedUsd(w.yoyDeltaCents)}${w.yoyPct !== null ? ` (${fmtSignedPct(w.yoyPct)})` : ''}` : 'Baseline'}`,
-    '',
-    `Income vs. Expense Gap (${summary.monthLabel}):`,
-    `  Income: ${fmtUsd(cf.incomeCents)}`,
-    `  Expenses: ${fmtUsd(cf.expenseCents)} (Transfers ${fmtUsd(cf.transferCents)} excluded)`,
-    `  Net Gap: ${fmtSignedUsd(cf.netGapCents)} (${cf.savingsRate}% savings rate)`,
-    '',
-    'Top Spending Categories:',
-    ...summary.topCategories.map(
-      (c) => `  - ${c.name}: ${fmtUsd(c.spentCents)}${c.budgetCents > 0 ? ` / ${fmtUsd(c.budgetCents)} budget` : ''}`
-    ),
-    '',
-    `Open Sampat: ${APP_PUBLIC_URL}`,
-  ];
+  const lines = [`Sampat — Monthly Wealth Summary (${summary.monthLabel})`, ''];
+
+  if (sec.wealthGrowth) {
+    lines.push(
+      `Ending Net Worth: ${fmtUsd(w.endingNetWorthCents)} (Assets ${fmtUsd(w.assetsCents)} - Liabilities ${fmtUsd(w.liabilitiesCents)})`,
+      `Month-over-Month: ${w.momDeltaCents !== null ? `${fmtSignedUsd(w.momDeltaCents)}${w.momPct !== null ? ` (${fmtSignedPct(w.momPct)})` : ''}` : 'Baseline'}`,
+      `YTD Growth: ${w.ytdDeltaCents !== null ? `${fmtSignedUsd(w.ytdDeltaCents)}${w.ytdPct !== null ? ` (${fmtSignedPct(w.ytdPct)})` : ''}` : 'Baseline'}`,
+      `Year-over-Year: ${w.yoyDeltaCents !== null ? `${fmtSignedUsd(w.yoyDeltaCents)}${w.yoyPct !== null ? ` (${fmtSignedPct(w.yoyPct)})` : ''}` : 'Baseline'}`
+    );
+    if (sec.assetBreakdown) {
+      lines.push(
+        `Breakdown: Cash ${fmtUsd(w.cashCents)} · Investments ${fmtUsd(w.investmentsCents)} · Liabilities ${fmtUsd(w.liabilitiesCents)}`
+      );
+    }
+    lines.push('');
+  }
+
+  if (sec.cashFlowGap) {
+    lines.push(
+      `Income vs. Expense Gap (${summary.monthLabel}):`,
+      `  Income: ${fmtUsd(cf.incomeCents)}`,
+      `  Expenses: ${fmtUsd(cf.expenseCents)} (Transfers ${fmtUsd(cf.transferCents)} excluded)`,
+      `  Net Gap: ${fmtSignedUsd(cf.netGapCents)} (${cf.savingsRate}% savings rate)`,
+      ''
+    );
+  }
+
+  if (sec.topCategories) {
+    lines.push(
+      'Top Spending Categories:',
+      ...summary.topCategories.map(
+        (c) => `  - ${c.name}: ${fmtUsd(c.spentCents)}${c.budgetCents > 0 ? ` / ${fmtUsd(c.budgetCents)} budget` : ''}`
+      ),
+      ''
+    );
+  }
+
+  if (sec.needsReview) {
+    lines.push(
+      cf.unreviewedCount > 0
+        ? `Needs Review: ${cf.unreviewedCount} unreviewed transaction${cf.unreviewedCount === 1 ? '' : 's'} in ${summary.monthLabel}.`
+        : `All transactions in ${summary.monthLabel} are reviewed.`,
+      ''
+    );
+  }
+
+  lines.push(`Open Sampat: ${APP_PUBLIC_URL}`);
   return lines.join('\n');
 }
 
-export async function sendMonthlySummaryEmail({ to, summary, fallbackOwnerEmail = '' }) {
+export async function sendMonthlySummaryEmail({ to, summary, sections, fallbackOwnerEmail = '' }) {
   const smtp = getSmtpConfig(fallbackOwnerEmail);
   if (!smtp.configured) {
     const err = new Error('Gmail SMTP is not configured on the server yet (missing SMTP_APP_PASSWORD).');
@@ -637,8 +701,8 @@ export async function sendMonthlySummaryEmail({ to, summary, fallbackOwnerEmail 
     from: `"Sampat" <${smtp.user}>`,
     to,
     subject: buildSummaryEmailSubject(summary),
-    text: renderMonthlySummaryText(summary),
-    html: renderMonthlySummaryEmailHtml(summary),
+    text: renderMonthlySummaryText(summary, sections),
+    html: renderMonthlySummaryEmailHtml(summary, sections),
   });
 
   return { messageId: info.messageId };

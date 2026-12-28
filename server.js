@@ -11,6 +11,7 @@ import {
   buildMonthlySummaryData,
   getPacificDateParts,
   getSmtpConfig,
+  normalizeMemberSections,
   normalizeSummaryConfig,
   sendMonthlySummaryEmail,
 } from './monthlySummaryService.js';
@@ -1090,6 +1091,7 @@ app.get('/api/settings/monthly-summary', requireAuth, async (req, res) => {
       myEmail,
       myEnabled: Boolean(myPref?.enabled),
       myLastSentMonthKey: myPref?.lastSentMonthKey || null,
+      mySections: normalizeMemberSections(myPref?.sections),
       sendDayOfMonth: cfg.sendDayOfMonth,
       emailConfigured: smtp.configured,
       senderEmail: smtp.user || PRIMARY_OWNER_EMAIL,
@@ -1124,18 +1126,42 @@ app.put('/api/settings/monthly-summary', requireAuth, async (req, res) => {
     const cfg = normalizeSummaryConfig(wsData.monthlySummary);
     const myEmail = (req.user.email || '').trim().toLowerCase();
 
-    // Every authorized member (owner, editor, or viewer) manages their own opt-in toggle independently
-    if (typeof req.body?.myEnabled === 'boolean') {
-      const idx = cfg.memberPrefs.findIndex((p) => p.email === myEmail);
-      if (idx >= 0) {
-        cfg.memberPrefs[idx] = { ...cfg.memberPrefs[idx], enabled: req.body.myEnabled };
-      } else {
+    const ensureMyPref = () => {
+      let idx = cfg.memberPrefs.findIndex((p) => p.email === myEmail);
+      if (idx < 0) {
         cfg.memberPrefs.push({
           email: myEmail,
-          enabled: req.body.myEnabled,
+          enabled: false,
           lastSentMonthKey: null,
+          sections: normalizeMemberSections(),
         });
+        idx = cfg.memberPrefs.length - 1;
       }
+      return idx;
+    };
+
+    // Every authorized member (owner, editor, or viewer) manages their own opt-in toggle independently
+    if (typeof req.body?.myEnabled === 'boolean') {
+      const idx = ensureMyPref();
+      cfg.memberPrefs[idx] = { ...cfg.memberPrefs[idx], enabled: req.body.myEnabled };
+    }
+
+    // Every authorized member can customize which sections appear in their own summary email
+    if (req.body?.mySections && typeof req.body.mySections === 'object') {
+      const idx = ensureMyPref();
+      const nextSections = normalizeMemberSections({
+        ...cfg.memberPrefs[idx].sections,
+        ...req.body.mySections,
+      });
+      if (
+        !nextSections.wealthGrowth &&
+        !nextSections.cashFlowGap &&
+        !nextSections.topCategories &&
+        !nextSections.needsReview
+      ) {
+        return res.status(400).json({ error: 'Keep at least one summary section enabled.' });
+      }
+      cfg.memberPrefs[idx] = { ...cfg.memberPrefs[idx], sections: nextSections };
     }
 
     // Only workspace owner can update the shared send day of month (1..5)
@@ -1165,6 +1191,7 @@ app.put('/api/settings/monthly-summary', requireAuth, async (req, res) => {
       myEmail,
       myEnabled: Boolean(myPref?.enabled),
       myLastSentMonthKey: myPref?.lastSentMonthKey || null,
+      mySections: normalizeMemberSections(myPref?.sections),
       sendDayOfMonth: cfg.sendDayOfMonth,
     });
   } catch (err) {
@@ -1179,11 +1206,17 @@ app.post('/api/summaries/monthly/send-test', requireAuth, async (req, res) => {
     if (!myEmail) {
       return res.status(400).json({ error: 'No verified email address found on your account.' });
     }
+    const wsDoc = await adminDb.collection('workspaces').doc(req.workspaceOwnerId).get();
+    const cfg = normalizeSummaryConfig(wsDoc.exists ? wsDoc.data()?.monthlySummary : undefined);
+    const myPref = cfg.memberPrefs.find((p) => p.email === myEmail);
+    const sections = normalizeMemberSections(req.body?.sections || myPref?.sections);
+
     const requestedMonth = typeof req.body?.monthKey === 'string' ? req.body.monthKey : undefined;
     const summary = await buildMonthlySummaryData(adminDb, req.workspaceOwnerId, requestedMonth);
     await sendMonthlySummaryEmail({
       to: myEmail,
       summary,
+      sections,
       fallbackOwnerEmail: PRIMARY_OWNER_EMAIL,
     });
     res.json({ ok: true, sentTo: myEmail, monthKey: summary.monthKey });
@@ -1245,6 +1278,7 @@ app.post('/api/cron/monthly-summary', async (req, res) => {
           await sendMonthlySummaryEmail({
             to: pref.email,
             summary,
+            sections: pref.sections,
             fallbackOwnerEmail: ownerEmail,
           });
           pref.lastSentMonthKey = targetMonthKey;

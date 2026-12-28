@@ -13,6 +13,7 @@ import {
   Moon,
   PieChart,
   RefreshCw,
+  Settings,
   ShieldCheck,
   Sun,
   Users,
@@ -62,6 +63,7 @@ import { OverviewView } from './components/OverviewView';
 import { TransactionsView, type QuickFilter } from './components/TransactionsView';
 import { BudgetsView } from './components/BudgetsView';
 import { AccountsView } from './components/AccountsView';
+import { SettingsView } from './components/SettingsView';
 import { ShareModal, type SharedMember } from './components/ShareModal';
 import { CategoriesModal, type CategoryInput } from './components/CategoriesModal';
 import { MonthlySummaryModal } from './components/MonthlySummaryModal';
@@ -823,6 +825,7 @@ export function App() {
     },
     { id: 'budgets', label: 'Budgets', icon: <PieChart className="w-4 h-4" /> },
     { id: 'accounts', label: 'Accounts', icon: <CreditCard className="w-4 h-4" /> },
+    { id: 'settings', label: 'Settings', icon: <Settings className="w-4 h-4" /> },
   ];
 
   const isEmptyOwner = Boolean(isOwner && liveAccounts.length === 0 && liveTransactions.length === 0);
@@ -1251,6 +1254,22 @@ export function App() {
             }}
           />
         )}
+        {activeTab === 'settings' && (
+          <SettingsView
+            userEmail={user.email || ''}
+            userDisplayName={user.displayName || ''}
+            role={role}
+            ownerEmail={workspaceCtx.ownerEmail || user.email || ''}
+            sharedMemberCount={sharedMembers.length}
+            lightTheme={lightTheme}
+            onToggleTheme={() => setLightTheme((v) => !v)}
+            onOpenShareModal={isOwner ? () => setShowShareModal(true) : undefined}
+            onOpenCategories={() => openCategoriesModal('list')}
+            onOpenSummaryPreview={() => setSummaryModal({ open: true, tab: 'preview' })}
+            onExportBackup={handleExportBackup}
+            onStatusMessage={flashStatus}
+          />
+        )}
       </main>
 
       {/* Auto-Categorization Rule Toast */}
@@ -1313,12 +1332,22 @@ export function App() {
               <button
                 onClick={() => {
                   setShowAccountMenu(false);
-                  setSummaryModal({ open: true, tab: 'settings' });
+                  setActiveTab('settings');
+                }}
+                className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-[color-mix(in_srgb,var(--fg)_6%,transparent)] cursor-pointer"
+              >
+                <Settings className="w-3.5 h-3.5 text-[var(--primary)]" />
+                <span>Settings</span>
+              </button>
+              <button
+                onClick={() => {
+                  setShowAccountMenu(false);
+                  setSummaryModal({ open: true, tab: 'preview' });
                 }}
                 className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-[color-mix(in_srgb,var(--fg)_6%,transparent)] cursor-pointer"
               >
                 <Mail className="w-3.5 h-3.5 text-[var(--primary)]" />
-                <span>Monthly Summary Emails</span>
+                <span>Monthly Summary</span>
               </button>
               {canEdit && (
                 <button
@@ -1404,11 +1433,12 @@ export function App() {
         </button>
       </div>
 
-      {/* Monthly Wealth Summary & Personal Email Settings Modal */}
+      {/* Monthly Wealth Summary Modal */}
       <MonthlySummaryModal
         open={summaryModal.open}
         initialTab={summaryModal.tab}
         onClose={() => setSummaryModal((prev) => ({ ...prev, open: false }))}
+        onOpenSettings={() => setActiveTab('settings')}
         onStatusMessage={flashStatus}
       />
 
