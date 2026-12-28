@@ -20,6 +20,8 @@ import {
   formatMonthLabel,
   formatSignedCents,
 } from '../data/defaults';
+import { useEscapeKey } from '../hooks/useEscapeKey';
+import { CategorySelect, type OpenCategoriesOptions } from './CategorySelect';
 import type {
   Account,
   Category,
@@ -46,6 +48,7 @@ interface OverviewViewProps {
   onMarkReviewed: (tx: Transaction) => void;
   onOpenNeedsReview: () => void;
   onOpenBudgets: () => void;
+  onOpenCategories?: (options: OpenCategoriesOptions) => void;
   onOpenMonthlySummary?: (tab?: 'preview' | 'settings') => void;
   onSaveHistoricalSnapshot?: (input: {
     date: string;
@@ -127,6 +130,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   onMarkReviewed,
   onOpenNeedsReview,
   onOpenBudgets,
+  onOpenCategories,
   onOpenMonthlySummary,
   onSaveHistoricalSnapshot,
   onDeleteHistoricalSnapshot,
@@ -146,6 +150,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const [snapAssets, setSnapAssets] = useState('');
   const [snapLiabs, setSnapLiabs] = useState('');
   const [savingSnap, setSavingSnap] = useState(false);
+
+  useEscapeKey(showSnapModal, () => setShowSnapModal(false));
 
   const wealth = useMemo(() => computeWealthSummary(accounts), [accounts]);
   const cashFlow = useMemo(
@@ -1649,22 +1655,16 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
-                    <select
-                      aria-label={`Category for ${tx.merchant}`}
+                    <CategorySelect
+                      ariaLabel={`Category for ${tx.merchant}`}
                       value={tx.categoryId}
-                      onChange={(e) => onUpdateTxCategory(tx, e.target.value)}
+                      categories={categories}
+                      groupedCategories={groupedCategories}
+                      canEdit={canEdit}
+                      onOpenCategories={onOpenCategories}
+                      onChange={(slug) => onUpdateTxCategory(tx, slug)}
                       className="input-theme rounded-lg px-2 py-1 text-xs cursor-pointer"
-                    >
-                      {groupedCategories.map(([grp, cats]) => (
-                        <optgroup key={grp} label={grp}>
-                          {cats.map((c) => (
-                            <option key={c.slug} value={c.slug}>
-                              {c.name}
-                            </option>
-                          ))}
-                        </optgroup>
-                      ))}
-                    </select>
+                    />
                     <span className="text-sm font-semibold tabular-nums w-20 text-right">
                       {formatCents(tx.amountCents)}
                     </span>

@@ -69,8 +69,10 @@ import { AccountsView } from './components/AccountsView';
 import { SettingsView } from './components/SettingsView';
 import { ShareModal, type SharedMember } from './components/ShareModal';
 import { CategoriesModal, type CategoryInput } from './components/CategoriesModal';
+import { type OpenCategoriesOptions } from './components/CategorySelect';
 import { MonthlySummaryModal } from './components/MonthlySummaryModal';
 import { AlertsModal } from './components/AlertsModal';
+import { useEscapeKey } from './hooks/useEscapeKey';
 import type {
   Account,
   AccountGroup,
@@ -136,6 +138,7 @@ export function App() {
     open: boolean;
     mode: 'list' | 'create';
     editCategory: Category | null;
+    onCreated?: (newSlug: string) => void;
   }>({ open: false, mode: 'list', editCategory: null });
   const [summaryModal, setSummaryModal] = useState<{
     open: boolean;
@@ -148,6 +151,9 @@ export function App() {
   const [showAccountMenu, setShowAccountMenu] = useState(false);
   const [avatarFailed, setAvatarFailed] = useState(false);
   const familyCatsSeededRef = useRef<string | null>(null);
+  const recentlyCreatedCatsRef = useRef<Map<string, { name: string; defaultType: TxType }>>(
+    new Map()
+  );
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
   const [monthKey, setMonthKey] = useState<string>(getCurrentMonthKey);
@@ -172,6 +178,9 @@ export function App() {
     categoryName: string;
     type: TxType;
   } | null>(null);
+
+  useEscapeKey(showAccountMenu, () => setShowAccountMenu(false));
+  useEscapeKey(Boolean(rulePrompt), () => setRulePrompt(null));
 
   // Theme class toggle
   useEffect(() => {
@@ -390,16 +399,40 @@ export function App() {
       });
   }, [workspaceOwnerId, canEdit, liveCategories]);
 
-  function openCategoriesModal(mode: 'list' | 'create' = 'list', editCategory?: Category) {
-    setCategoriesModal({ open: true, mode, editCategory: editCategory || null });
+  function openCategoriesModal(
+    modeOrOpts: 'list' | 'create' | OpenCategoriesOptions = 'list',
+    editCategory?: Category
+  ) {
+    if (typeof modeOrOpts === 'object' && modeOrOpts !== null) {
+      setCategoriesModal({
+        open: true,
+        mode: modeOrOpts.mode || 'list',
+        editCategory: modeOrOpts.editCategory || null,
+        onCreated: modeOrOpts.onCreated,
+      });
+      return;
+    }
+    setCategoriesModal({
+      open: true,
+      mode: modeOrOpts,
+      editCategory: editCategory || null,
+      onCreated: undefined,
+    });
   }
 
-  async function handleCreateCategory(input: CategoryInput) {
+  async function handleCreateCategory(input: CategoryInput): Promise<string | void> {
     const ownerUid = requireEditAccess();
     if (!ownerUid) return;
     await ensureDefaultCategories(ownerUid, liveCategories);
-    await createCustomCategory(ownerUid, input, categories);
+    const createdSlug = await createCustomCategory(ownerUid, input, categories);
+    if (createdSlug) {
+      recentlyCreatedCatsRef.current.set(createdSlug, {
+        name: input.name.trim(),
+        defaultType: input.defaultType,
+      });
+    }
     flashStatus(`Created category "${input.name}".`);
+    return createdSlug;
   }
 
   async function handleUpdateCategory(category: Category, patch: CategoryInput) {
@@ -470,7 +503,7 @@ export function App() {
   async function handleUpdateTxCategory(tx: Transaction, categoryId: string) {
     const ownerUid = requireEditAccess();
     if (!ownerUid || tx.ownerId !== ownerUid) return;
-    const cat = categoryMap.get(categoryId);
+    const cat = categoryMap.get(categoryId) || recentlyCreatedCatsRef.current.get(categoryId);
     const nextType = cat ? cat.defaultType : tx.type;
     const patch: Partial<Transaction> = { categoryId, type: nextType, reviewed: true };
     if (nextType === 'income' && tx.amountCents < 0) patch.amountCents = Math.abs(tx.amountCents);
@@ -1445,6 +1478,7 @@ export function App() {
               setActiveTab('transactions');
             }}
             onOpenBudgets={() => setActiveTab('budgets')}
+            onOpenCategories={openCategoriesModal}
             onOpenMonthlySummary={(tab = 'preview') => setSummaryModal({ open: true, tab })}
             onSaveHistoricalSnapshot={async (input) => {
               const ownerUid = requireEditAccess();
@@ -1468,6 +1502,7 @@ export function App() {
             rules={liveRules}
             quickFilter={quickFilter}
             categoryFilter={categoryFilter}
+            canEdit={canEdit}
             onChangeQuickFilter={setQuickFilter}
             onChangeCategoryFilter={setCategoryFilter}
             onUpdateTxType={handleUpdateTxType}
@@ -1856,10 +1891,18 @@ export function App() {
         categories={categories}
         transactions={liveTransactions}
         canEdit={canEdit}
-        onClose={() => setCategoriesModal((prev) => ({ ...prev, open: false, editCategory: null }))}
+        onClose={() =>
+          setCategoriesModal((prev) => ({
+            ...prev,
+            open: false,
+            editCategory: null,
+            onCreated: undefined,
+          }))
+        }
         onCreateCategory={handleCreateCategory}
         onUpdateCategory={handleUpdateCategory}
         onDeleteCategory={handleDeleteCategory}
+        onCategoryCreated={categoriesModal.onCreated}
       />
 
       {/* Owner Shared Access Modal */}

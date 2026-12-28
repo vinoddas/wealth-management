@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import type { AlertItem } from '../types';
+import { useEscapeKey } from '../hooks/useEscapeKey';
 
 interface AlertsModalProps {
   open: boolean;
@@ -54,6 +55,8 @@ export const AlertsModal: React.FC<AlertsModalProps> = ({
   onOpenAlertSettings,
 }) => {
   const [filter, setFilter] = useState<'all' | 'unread'>('all');
+
+  useEscapeKey(open, onClose);
 
   if (!open) return null;
 

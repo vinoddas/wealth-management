@@ -19,6 +19,7 @@ import {
   shiftMonthKey,
 } from '../data/defaults';
 import type { MonthlySummaryData, MonthlySummarySettings } from '../types';
+import { useEscapeKey } from '../hooks/useEscapeKey';
 
 interface MonthlySummaryModalProps {
   open: boolean;
@@ -55,6 +56,8 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
   const [savingPref, setSavingPref] = useState(false);
   const [sendingTest, setSendingTest] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+
+  useEscapeKey(open, onClose);
 
   const currentMonthKey = getCurrentMonthKey();
 

@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { computeWealthSummary, formatCents } from '../data/defaults';
+import { useEscapeKey } from '../hooks/useEscapeKey';
 import type { Account, AccountGroup, PlaidStatusResponse } from '../types';
 
 interface AccountsViewProps {
@@ -83,6 +84,9 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   const [showAddModal, setShowAddModal] = useState(false);
   const [showPlaidInfo, setShowPlaidInfo] = useState(false);
   const [connecting, setConnecting] = useState(false);
+
+  useEscapeKey(showAddModal, () => setShowAddModal(false));
+  useEscapeKey(showPlaidInfo, () => setShowPlaidInfo(false));
 
   const [name, setName] = useState('');
   const [institution, setInstitution] = useState('');

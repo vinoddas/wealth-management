@@ -19,6 +19,8 @@ import {
   parseBankCsv,
   type ParsedCsvRow,
 } from '../data/defaults';
+import { useEscapeKey } from '../hooks/useEscapeKey';
+import { CategorySelect, type OpenCategoriesOptions } from './CategorySelect';
 import type {
   Account,
   CategorizationRule,
@@ -36,6 +38,7 @@ interface TransactionsViewProps {
   rules: CategorizationRule[];
   quickFilter: QuickFilter;
   categoryFilter: string;
+  canEdit?: boolean;
   onChangeQuickFilter: (f: QuickFilter) => void;
   onChangeCategoryFilter: (cat: string) => void;
   onUpdateTxType: (tx: Transaction, type: TxType) => void;
@@ -57,7 +60,7 @@ interface TransactionsViewProps {
   onImportCsv: (accountId: string, rows: ParsedCsvRow[]) => Promise<void>;
   onDeleteRule: (ruleId: string) => void;
   onCleanupOrphans: () => Promise<void>;
-  onOpenCategories?: (mode?: 'list' | 'create') => void;
+  onOpenCategories?: (options: OpenCategoriesOptions) => void;
 }
 
 export const TransactionsView: React.FC<TransactionsViewProps> = ({
@@ -67,6 +70,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
   rules,
   quickFilter,
   categoryFilter,
+  canEdit = true,
   onChangeQuickFilter,
   onChangeCategoryFilter,
   onUpdateTxType,
@@ -117,6 +121,11 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
   const [csvBusy, setCsvBusy] = useState(false);
 
   const [showRulesModal, setShowRulesModal] = useState(false);
+
+  useEscapeKey(Boolean(splitTarget), () => setSplitTarget(null));
+  useEscapeKey(showManualModal, () => setShowManualModal(false));
+  useEscapeKey(showCsvModal, () => setShowCsvModal(false));
+  useEscapeKey(showRulesModal, () => setShowRulesModal(false));
 
   const accountMap = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
   const categoryMap = useMemo(() => new Map(categories.map((c) => [c.slug, c])), [categories]);
@@ -232,7 +241,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           {onOpenCategories && (
             <button
-              onClick={() => onOpenCategories('list')}
+              onClick={() => onOpenCategories({ mode: 'list' })}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-theme surface-card hover:border-[var(--primary)] cursor-pointer transition"
             >
               <Tag className="w-3.5 h-3.5 text-[var(--primary)]" />
@@ -333,22 +342,17 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                 </option>
               ))}
             </select>
-            <select
+            <CategorySelect
+              ariaLabel="Filter by category"
               value={categoryFilter}
-              onChange={(e) => onChangeCategoryFilter(e.target.value)}
+              categories={categories}
+              groupedCategories={groupedCategories}
+              canEdit={canEdit}
+              onOpenCategories={onOpenCategories}
+              leadingOption={{ value: 'all', label: 'All Categories' }}
+              onChange={(slug) => onChangeCategoryFilter(slug)}
               className="input-theme rounded-lg px-2.5 py-1.5 text-xs cursor-pointer"
-            >
-              <option value="all">All Categories</option>
-              {groupedCategories.map(([grp, cats]) => (
-                <optgroup key={grp} label={grp}>
-                  {cats.map((c) => (
-                    <option key={c.slug} value={c.slug}>
-                      {c.name}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-            </select>
+            />
           </div>
         </div>
 
@@ -402,22 +406,17 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
               <option value="income">Income</option>
               <option value="transfer">Transfer</option>
             </select>
-            <select
+            <CategorySelect
+              ariaLabel="Bulk set category"
               value={bulkCat}
-              onChange={(e) => setBulkCat(e.target.value)}
-              className="input-theme rounded-lg px-2 py-1 text-xs"
-            >
-              <option value="">Set Category...</option>
-              {groupedCategories.map(([grp, cats]) => (
-                <optgroup key={grp} label={grp}>
-                  {cats.map((c) => (
-                    <option key={c.slug} value={c.slug}>
-                      {c.name}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-            </select>
+              categories={categories}
+              groupedCategories={groupedCategories}
+              canEdit={canEdit}
+              onOpenCategories={onOpenCategories}
+              leadingOption={{ value: '', label: 'Set Category...' }}
+              onChange={(slug) => setBulkCat(slug)}
+              className="input-theme rounded-lg px-2 py-1 text-xs cursor-pointer"
+            />
             <button
               onClick={() => {
                 onBulkUpdate(Array.from(selectedIds), {
@@ -601,24 +600,18 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                         </select>
                       </td>
                       <td className="py-2.5 px-2">
-                        <select
-                          aria-label={`Category for ${tx.merchant}`}
+                        <CategorySelect
+                          ariaLabel={`Category for ${tx.merchant}`}
                           value={tx.categoryId}
-                          onChange={(e) => onUpdateTxCategory(tx, e.target.value)}
+                          categories={categories}
+                          groupedCategories={groupedCategories}
+                          canEdit={canEdit}
+                          onOpenCategories={onOpenCategories}
+                          onChange={(slug) => onUpdateTxCategory(tx, slug)}
                           className={`input-theme rounded-lg px-2 py-1 text-xs cursor-pointer ${
                             tx.categoryId === 'uncategorized' ? 'border-[var(--warning)]' : ''
                           }`}
-                        >
-                          {groupedCategories.map(([grp, cats]) => (
-                            <optgroup key={grp} label={grp}>
-                              {cats.map((c) => (
-                                <option key={c.slug} value={c.slug}>
-                                  {c.name}
-                                </option>
-                              ))}
-                            </optgroup>
-                          ))}
-                        </select>
+                        />
                       </td>
                       <td
                         className={`py-2.5 px-2 text-right font-semibold tabular-nums whitespace-nowrap ${amtColor}`}
@@ -695,21 +688,16 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
               <div className="space-y-1.5">
                 <label className="text-muted block">Split 1</label>
                 <div className="flex gap-2">
-                  <select
+                  <CategorySelect
+                    ariaLabel="Split 1 category"
                     value={splitPart1Cat}
-                    onChange={(e) => setSplitPart1Cat(e.target.value)}
-                    className="input-theme flex-1 rounded-lg px-2.5 py-1.5"
-                  >
-                    {groupedCategories.map(([grp, cats]) => (
-                      <optgroup key={grp} label={grp}>
-                        {cats.map((c) => (
-                          <option key={c.slug} value={c.slug}>
-                            {c.name}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ))}
-                  </select>
+                    categories={categories}
+                    groupedCategories={groupedCategories}
+                    canEdit={canEdit}
+                    onOpenCategories={onOpenCategories}
+                    onChange={(slug) => setSplitPart1Cat(slug)}
+                    className="input-theme flex-1 rounded-lg px-2.5 py-1.5 cursor-pointer"
+                  />
                   <input
                     type="number"
                     step="0.01"
@@ -722,21 +710,16 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
               <div className="space-y-1.5">
                 <label className="text-muted block">Split 2</label>
                 <div className="flex gap-2">
-                  <select
+                  <CategorySelect
+                    ariaLabel="Split 2 category"
                     value={splitPart2Cat}
-                    onChange={(e) => setSplitPart2Cat(e.target.value)}
-                    className="input-theme flex-1 rounded-lg px-2.5 py-1.5"
-                  >
-                    {groupedCategories.map(([grp, cats]) => (
-                      <optgroup key={grp} label={grp}>
-                        {cats.map((c) => (
-                          <option key={c.slug} value={c.slug}>
-                            {c.name}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ))}
-                  </select>
+                    categories={categories}
+                    groupedCategories={groupedCategories}
+                    canEdit={canEdit}
+                    onOpenCategories={onOpenCategories}
+                    onChange={(slug) => setSplitPart2Cat(slug)}
+                    className="input-theme flex-1 rounded-lg px-2.5 py-1.5 cursor-pointer"
+                  />
                   <input
                     type="number"
                     step="0.01"
@@ -871,21 +854,16 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                 </div>
                 <div>
                   <label className="text-muted block mb-1">Category</label>
-                  <select
+                  <CategorySelect
+                    ariaLabel="Manual transaction category"
                     value={manualCat}
-                    onChange={(e) => setManualCat(e.target.value)}
-                    className="input-theme w-full rounded-lg px-2.5 py-1.5"
-                  >
-                    {groupedCategories.map(([grp, cats]) => (
-                      <optgroup key={grp} label={grp}>
-                        {cats.map((c) => (
-                          <option key={c.slug} value={c.slug}>
-                            {c.name}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ))}
-                  </select>
+                    categories={categories}
+                    groupedCategories={groupedCategories}
+                    canEdit={canEdit}
+                    onOpenCategories={onOpenCategories}
+                    onChange={(slug) => setManualCat(slug)}
+                    className="input-theme w-full rounded-lg px-2.5 py-1.5 cursor-pointer"
+                  />
                 </div>
               </div>
               <div>

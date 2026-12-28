@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Check, Copy, Trash2, UserPlus, Users, X } from 'lucide-react';
+import { useEscapeKey } from '../hooks/useEscapeKey';
 
 export interface SharedMember {
   email: string;
@@ -26,6 +27,8 @@ export const ShareModal: React.FC<ShareModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+
+  useEscapeKey(open, onClose);
 
   if (!open) return null;
 

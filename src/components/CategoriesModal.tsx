@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Check, Pencil, Plus, Tag, Trash2, X } from 'lucide-react';
 import { CATEGORY_COLOR_PRESETS, DEFAULT_CATEGORY_GROUPS } from '../data/defaults';
+import { useEscapeKey } from '../hooks/useEscapeKey';
 import type { Category, Transaction, TxType } from '../types';
 
 export interface CategoryInput {
@@ -18,9 +19,10 @@ interface CategoriesModalProps {
   transactions: Transaction[];
   canEdit: boolean;
   onClose: () => void;
-  onCreateCategory: (input: CategoryInput) => Promise<void>;
+  onCreateCategory: (input: CategoryInput) => Promise<string | void>;
   onUpdateCategory: (category: Category, patch: CategoryInput) => Promise<void>;
   onDeleteCategory: (category: Category) => Promise<void>;
+  onCategoryCreated?: (newSlug: string) => void;
 }
 
 const CUSTOM_GROUP_SENTINEL = '__custom__';
@@ -36,6 +38,7 @@ export const CategoriesModal: React.FC<CategoriesModalProps> = ({
   onCreateCategory,
   onUpdateCategory,
   onDeleteCategory,
+  onCategoryCreated,
 }) => {
   const [formMode, setFormMode] = useState<'none' | 'create' | 'edit'>('none');
   const [editingCat, setEditingCat] = useState<Category | null>(null);
@@ -48,6 +51,8 @@ export const CategoriesModal: React.FC<CategoriesModalProps> = ({
   const [customGroup, setCustomGroup] = useState('');
   const [defaultType, setDefaultType] = useState<TxType>('expense');
   const [color, setColor] = useState('#06b6d4');
+
+  useEscapeKey(open, onClose);
 
   const availableGroups = useMemo(() => {
     const set = new Set<string>(DEFAULT_CATEGORY_GROUPS);
@@ -133,10 +138,18 @@ export const CategoriesModal: React.FC<CategoriesModalProps> = ({
       };
       if (formMode === 'edit' && editingCat) {
         await onUpdateCategory(editingCat, payload);
+        resetForm();
+        if (initialEditCategory) {
+          onClose();
+        }
       } else {
-        await onCreateCategory(payload);
+        const createdSlug = await onCreateCategory(payload);
+        resetForm();
+        if (createdSlug && onCategoryCreated) {
+          onCategoryCreated(createdSlug);
+          onClose();
+        }
       }
-      resetForm();
     } finally {
       setSaving(false);
     }
@@ -159,7 +172,7 @@ export const CategoriesModal: React.FC<CategoriesModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60"
+      className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60"
       onClick={onClose}
     >
       <div
