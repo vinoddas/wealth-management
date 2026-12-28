@@ -1,17 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
   <defs>
     <linearGradient id="sampatBg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#3b82f6" />
-      <stop offset="100%" stop-color="#1d4ed8" />
+      <stop offset="0%" stop-color="#22d3ee" />
+      <stop offset="100%" stop-color="#0891b2" />
     </linearGradient>
     <linearGradient id="sampatHighlight" x1="0" y1="0" x2="0" y2="64" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22" />
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.26" />
       <stop offset="50%" stop-color="#ffffff" stop-opacity="0" />
     </linearGradient>
   </defs>
-  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#sampatBg)" />
-  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#sampatHighlight)" />
-  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" stroke="#ffffff" stroke-opacity="0.16" stroke-width="1.5" />
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#sampatBg)" />
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#sampatHighlight)" />
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="15.25" stroke="#ffffff" stroke-opacity="0.2" stroke-width="1.5" />
   <!-- Clean geometric S monogram -->
   <path
     d="M44.5 21.5C43 17.5 38.2 15.5 32.5 15.5C25.5 15.5 20.5 19.1 20.5 24C20.5 29 25 30.8 32 32.2C39 33.6 44 35.6 44 41C44 46.2 38.6 49.5 31.5 49.5C25.2 49.5 20.6 47.1 19 42.8"
@@ -20,6 +20,6 @@
     stroke-linecap="round"
     stroke-linejoin="round"
   />
-  <!-- Emerald upward accent dot on the upper right crest -->
-  <circle cx="44.5" cy="21" r="4.5" fill="#10b981" stroke="#ffffff" stroke-width="2" />
+  <!-- Coral peach accent dot on the upper right crest -->
+  <circle cx="44.5" cy="21" r="4.5" fill="#fb7185" stroke="#ffffff" stroke-width="2" />
 </svg>

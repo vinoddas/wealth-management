@@ -215,9 +215,13 @@ export function App() {
   useEscapeKey(showAccountMenu, () => setShowAccountMenu(false));
   useEscapeKey(Boolean(rulePrompt), () => setRulePrompt(null));
 
-  // Theme class toggle
+  // Theme class toggle + mobile browser theme-color sync
   useEffect(() => {
     document.documentElement.classList.toggle('theme-light', lightTheme);
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', lightTheme ? '#f2fdff' : '#08171c');
+    }
   }, [lightTheme]);
 
   // Fetch non-sensitive Plaid status from backend when authorized
@@ -1236,7 +1240,7 @@ export function App() {
         <div className="surface-card border rounded-2xl w-full max-w-md p-7 shadow-2xl space-y-6">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-[var(--primary)] text-[var(--primary-fg)] font-bold text-base">
+              <div className="w-10 h-10 rounded-xl flex items-center justify-center brand-gradient font-bold text-base">
                 S
               </div>
               <div>
@@ -1340,7 +1344,7 @@ export function App() {
           <div className="surface-card border rounded-2xl w-full max-w-lg p-7 shadow-2xl space-y-6">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-[var(--primary)] text-[var(--primary-fg)] font-bold text-base">
+                <div className="w-10 h-10 rounded-xl flex items-center justify-center brand-gradient font-bold text-base">
                   S
                 </div>
                 <div>
@@ -1527,7 +1531,7 @@ export function App() {
         <div className="space-y-6">
           <div className="px-2 flex items-center justify-between">
             <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-lg flex items-center justify-center bg-[var(--primary)] text-[var(--primary-fg)] font-bold text-sm shrink-0">
+              <div className="w-8 h-8 rounded-lg flex items-center justify-center brand-gradient font-bold text-sm shrink-0">
                 S
               </div>
               <div className="min-w-0">
@@ -1666,7 +1670,7 @@ export function App() {
       <header className="md:hidden sticky top-0 z-20 surface-sidebar border-b border-theme">
         <div className="flex items-center justify-between px-4 py-2.5">
           <div className="flex items-center gap-2 min-w-0">
-            <div className="w-7 h-7 rounded-lg flex items-center justify-center bg-[var(--primary)] text-[var(--primary-fg)] font-bold text-xs shrink-0">
+            <div className="w-7 h-7 rounded-lg flex items-center justify-center brand-gradient font-bold text-xs shrink-0">
               S
             </div>
             <div className="min-w-0 leading-tight">
