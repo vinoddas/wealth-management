@@ -18,6 +18,7 @@ import type {
   MonthlySummarySettings,
   WorkspaceRole,
 } from '../types';
+import { AlertSettingsCard } from './AlertSettingsCard';
 
 interface SettingsViewProps {
   userEmail: string;
@@ -26,10 +27,14 @@ interface SettingsViewProps {
   ownerEmail: string;
   sharedMemberCount: number;
   lightTheme: boolean;
+  unreadAlertCount: number;
+  checkingAlerts: boolean;
   onToggleTheme: () => void;
   onOpenShareModal?: () => void;
   onOpenCategories: () => void;
   onOpenSummaryPreview: () => void;
+  onOpenAlertsModal: () => void;
+  onCheckAlertsNow: () => Promise<void>;
   onExportBackup: () => void;
   onStatusMessage?: (msg: string) => void;
 }
@@ -84,10 +89,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   ownerEmail,
   sharedMemberCount,
   lightTheme,
+  unreadAlertCount,
+  checkingAlerts,
   onToggleTheme,
   onOpenShareModal,
   onOpenCategories,
   onOpenSummaryPreview,
+  onOpenAlertsModal,
+  onCheckAlertsNow,
   onExportBackup,
   onStatusMessage,
 }) => {
@@ -483,7 +492,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       </section>
 
       {/* ================================================================= */}
-      {/* 2. APPEARANCE, HOUSEHOLD ACCESS & WORKSPACE TOOLS                 */}
+      {/* 2. SMART ALERTS (PER-MEMBER RULES, THRESHOLDS & EMAIL TOGGLES)    */}
+      {/* ================================================================= */}
+      <AlertSettingsCard
+        userEmail={userEmail}
+        unreadCount={unreadAlertCount}
+        checkingAlerts={checkingAlerts}
+        onOpenAlertsModal={onOpenAlertsModal}
+        onCheckAlertsNow={onCheckAlertsNow}
+        onStatusMessage={onStatusMessage}
+      />
+
+      {/* ================================================================= */}
+      {/* 3. APPEARANCE, HOUSEHOLD ACCESS & WORKSPACE TOOLS                 */}
       {/* ================================================================= */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
         {/* Appearance */}

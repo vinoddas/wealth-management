@@ -15,6 +15,13 @@ import {
   normalizeSummaryConfig,
   sendMonthlySummaryEmail,
 } from './monthlySummaryService.js';
+import {
+  createDefaultMemberAlertPref,
+  evaluateWorkspaceAlerts,
+  normalizeAlertRules,
+  normalizeAlertsConfig,
+  sendAlertDigestEmail,
+} from './alertsService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -842,6 +849,11 @@ app.post('/api/plaid/sync', requireAuth, requireEditor, async (req, res) => {
         });
       }
     }
+    // Evaluate alerts on freshly synced accounts & transactions (non-fatal)
+    await evaluateWorkspaceAlerts(adminDb, req.workspaceOwnerId, {
+      fallbackOwnerEmail: PRIMARY_OWNER_EMAIL,
+    }).catch((err) => console.warn('Post-sync alert check warning:', err.message));
+
     res.json({ ok: true, plaidConfigured: true, results });
   } catch (err) {
     console.error('Sync error:', err.message);
@@ -873,6 +885,9 @@ app.post('/api/plaid/webhook', async (req, res) => {
       (webhook_type === 'ITEM' && webhook_code === 'NEW_ACCOUNTS_AVAILABLE')
     ) {
       await syncPlaidConnection(ownerId, connDoc);
+      await evaluateWorkspaceAlerts(adminDb, ownerId, {
+        fallbackOwnerEmail: PRIMARY_OWNER_EMAIL,
+      }).catch((err) => console.warn('Post-webhook alert check warning:', err.message));
     } else if (webhook_type === 'ITEM' && webhook_code === 'ERROR') {
       await connDoc.ref.set({ status: 'needs_reauth' }, { merge: true });
       const accSnap = await adminDb
@@ -883,6 +898,9 @@ app.post('/api/plaid/webhook', async (req, res) => {
       const b = adminDb.batch();
       accSnap.docs.forEach((a) => b.update(a.ref, { status: 'needs_reauth' }));
       await b.commit();
+      await evaluateWorkspaceAlerts(adminDb, ownerId, {
+        fallbackOwnerEmail: PRIMARY_OWNER_EMAIL,
+      }).catch((err) => console.warn('Post-webhook reauth alert warning:', err.message));
     }
     res.status(200).json({ received: true });
   } catch (err) {
@@ -1306,6 +1324,252 @@ app.post('/api/cron/monthly-summary', async (req, res) => {
   } catch (err) {
     console.error('Cron monthly-summary failed:', err.message);
     res.status(500).json({ error: 'Monthly summary cron failed.' });
+  }
+});
+
+// ============================================================================
+// Smart Alerts & Per-Member Alert Settings (Emails Default: OFF)
+// ============================================================================
+app.get('/api/settings/alerts', requireAuth, async (req, res) => {
+  try {
+    const wsDoc = await adminDb.collection('workspaces').doc(req.workspaceOwnerId).get();
+    const wsData = wsDoc.exists ? wsDoc.data() : {};
+    const cfg = normalizeAlertsConfig(wsData.alertSettings);
+    const myEmail = (req.user.email || '').trim().toLowerCase();
+    const pref = cfg.memberPrefs.find((p) => p.email === myEmail) || createDefaultMemberAlertPref(myEmail);
+    const smtp = getSmtpConfig(PRIMARY_OWNER_EMAIL);
+
+    res.json({
+      myEmail,
+      inAppEnabled: pref.inAppEnabled,
+      emailEnabled: pref.emailEnabled,
+      rules: pref.rules,
+      emailConfigured: smtp.configured,
+      senderEmail: smtp.user || PRIMARY_OWNER_EMAIL,
+    });
+  } catch (err) {
+    console.error('Failed to load alert settings:', err.message);
+    res.status(500).json({ error: 'Failed to load alert settings.' });
+  }
+});
+
+app.put('/api/settings/alerts', requireAuth, async (req, res) => {
+  try {
+    const wsRef = adminDb.collection('workspaces').doc(req.workspaceOwnerId);
+    const wsDoc = await wsRef.get();
+    const wsData = wsDoc.exists ? wsDoc.data() : {};
+    const cfg = normalizeAlertsConfig(wsData.alertSettings);
+    const myEmail = (req.user.email || '').trim().toLowerCase();
+
+    let idx = cfg.memberPrefs.findIndex((p) => p.email === myEmail);
+    if (idx < 0) {
+      cfg.memberPrefs.push(createDefaultMemberAlertPref(myEmail));
+      idx = cfg.memberPrefs.length - 1;
+    }
+
+    const current = cfg.memberPrefs[idx];
+    const nextPref = {
+      email: myEmail,
+      inAppEnabled:
+        typeof req.body?.inAppEnabled === 'boolean' ? req.body.inAppEnabled : current.inAppEnabled,
+      emailEnabled:
+        typeof req.body?.emailEnabled === 'boolean' ? req.body.emailEnabled : current.emailEnabled,
+      rules:
+        req.body?.rules && typeof req.body.rules === 'object'
+          ? normalizeAlertRules({
+              largeTransaction: { ...current.rules.largeTransaction, ...(req.body.rules.largeTransaction || {}) },
+              bankReauth: { ...current.rules.bankReauth, ...(req.body.rules.bankReauth || {}) },
+              lowCash: { ...current.rules.lowCash, ...(req.body.rules.lowCash || {}) },
+              duplicateCharge: { ...current.rules.duplicateCharge, ...(req.body.rules.duplicateCharge || {}) },
+              netWorthSwing: { ...current.rules.netWorthSwing, ...(req.body.rules.netWorthSwing || {}) },
+              highCreditCard: { ...current.rules.highCreditCard, ...(req.body.rules.highCreditCard || {}) },
+              needsReviewWeekly: { ...current.rules.needsReviewWeekly, ...(req.body.rules.needsReviewWeekly || {}) },
+              recurringHike: { ...current.rules.recurringHike, ...(req.body.rules.recurringHike || {}) },
+            })
+          : current.rules,
+    };
+
+    cfg.memberPrefs[idx] = nextPref;
+    await wsRef.set(
+      {
+        alertSettings: cfg,
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    );
+
+    const smtp = getSmtpConfig(PRIMARY_OWNER_EMAIL);
+    res.json({
+      ok: true,
+      myEmail,
+      inAppEnabled: nextPref.inAppEnabled,
+      emailEnabled: nextPref.emailEnabled,
+      rules: nextPref.rules,
+      emailConfigured: smtp.configured,
+      senderEmail: smtp.user || PRIMARY_OWNER_EMAIL,
+    });
+  } catch (err) {
+    console.error('Failed to save alert settings:', err.message);
+    res.status(500).json({ error: 'Failed to save alert settings.' });
+  }
+});
+
+async function loadMemberAlerts(ownerId, recipientEmail) {
+  const snap = await adminDb
+    .collection('alerts')
+    .where('ownerId', '==', ownerId)
+    .get();
+  const items = snap.docs
+    .map((d) => ({ id: d.id, ...d.data() }))
+    .filter((a) => a.recipientEmail === recipientEmail && !a.dismissed)
+    .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+    .slice(0, 50);
+  const unreadCount = items.filter((a) => !a.read).length;
+  return { alerts: items, unreadCount };
+}
+
+app.get('/api/alerts', requireAuth, async (req, res) => {
+  try {
+    const myEmail = (req.user.email || '').trim().toLowerCase();
+    const data = await loadMemberAlerts(req.workspaceOwnerId, myEmail);
+    res.json(data);
+  } catch (err) {
+    console.error('Failed to load alerts:', err.message);
+    res.status(500).json({ error: 'Failed to load alerts.' });
+  }
+});
+
+app.post('/api/alerts/check', requireAuth, async (req, res) => {
+  try {
+    const myEmail = (req.user.email || '').trim().toLowerCase();
+    const evalResult = await evaluateWorkspaceAlerts(adminDb, req.workspaceOwnerId, {
+      targetEmail: myEmail,
+      fallbackOwnerEmail: PRIMARY_OWNER_EMAIL,
+      forceWeekly: true,
+      sendEmails: true,
+    });
+    const data = await loadMemberAlerts(req.workspaceOwnerId, myEmail);
+    res.json({ ok: true, ...evalResult, ...data });
+  } catch (err) {
+    console.error('Alert check failed:', err.message);
+    res.status(500).json({ error: 'Failed to evaluate alerts.' });
+  }
+});
+
+app.post('/api/alerts/test-email', requireAuth, async (req, res) => {
+  try {
+    const myEmail = (req.user.email || '').trim().toLowerCase();
+    if (!myEmail) {
+      return res.status(400).json({ error: 'No verified email address found on your account.' });
+    }
+    const sampleAlerts = [
+      {
+        severity: 'warning',
+        title: 'Large charge: $642.50 at Sample Merchant',
+        message: 'Sample alert preview — you will receive emails like this only for alert types you opt into under Settings → Alerts.',
+      },
+      {
+        severity: 'info',
+        title: 'Net worth up +3.4% (+$14,200)',
+        message: 'Multiple alerts triggered during the same check are bundled cleanly into a single digest email.',
+      },
+    ];
+    await sendAlertDigestEmail({
+      to: myEmail,
+      alerts: sampleAlerts,
+      isTest: true,
+      fallbackOwnerEmail: PRIMARY_OWNER_EMAIL,
+    });
+    res.json({ ok: true, sentTo: myEmail });
+  } catch (err) {
+    if (err.code === 'EMAIL_NOT_CONFIGURED') {
+      return res.status(503).json({
+        error: 'Email delivery is not configured on the server yet.',
+        setupRequired: true,
+      });
+    }
+    console.error('Test alert email failed:', err.message);
+    res.status(500).json({ error: 'Failed to send test alert email.' });
+  }
+});
+
+app.post('/api/alerts/mark-all-read', requireAuth, async (req, res) => {
+  try {
+    const myEmail = (req.user.email || '').trim().toLowerCase();
+    const snap = await adminDb
+      .collection('alerts')
+      .where('ownerId', '==', req.workspaceOwnerId)
+      .get();
+    const unreadDocs = snap.docs.filter((d) => {
+      const data = d.data();
+      return data.recipientEmail === myEmail && !data.read && !data.dismissed;
+    });
+    for (let i = 0; i < unreadDocs.length; i += 400) {
+      const b = adminDb.batch();
+      unreadDocs.slice(i, i + 400).forEach((d) => b.update(d.ref, { read: true }));
+      await b.commit();
+    }
+    res.json({ ok: true, updated: unreadDocs.length });
+  } catch (err) {
+    console.error('Mark all alerts read failed:', err.message);
+    res.status(500).json({ error: 'Failed to mark alerts as read.' });
+  }
+});
+
+app.post('/api/alerts/:alertId/read', requireAuth, async (req, res) => {
+  try {
+    const myEmail = (req.user.email || '').trim().toLowerCase();
+    const ref = adminDb.collection('alerts').doc(req.params.alertId);
+    const doc = await ref.get();
+    if (!doc.exists || doc.data().ownerId !== req.workspaceOwnerId || doc.data().recipientEmail !== myEmail) {
+      return res.status(404).json({ error: 'Alert not found.' });
+    }
+    await ref.update({ read: true });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Mark alert read failed:', err.message);
+    res.status(500).json({ error: 'Failed to mark alert as read.' });
+  }
+});
+
+app.post('/api/alerts/:alertId/dismiss', requireAuth, async (req, res) => {
+  try {
+    const myEmail = (req.user.email || '').trim().toLowerCase();
+    const ref = adminDb.collection('alerts').doc(req.params.alertId);
+    const doc = await ref.get();
+    if (!doc.exists || doc.data().ownerId !== req.workspaceOwnerId || doc.data().recipientEmail !== myEmail) {
+      return res.status(404).json({ error: 'Alert not found.' });
+    }
+    await ref.update({ dismissed: true, read: true });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Dismiss alert failed:', err.message);
+    res.status(500).json({ error: 'Failed to dismiss alert.' });
+  }
+});
+
+// Scheduled Daily Alerts Sweep (invoked by Cloud Scheduler daily at 9:00 AM PT)
+app.post('/api/cron/alerts', async (req, res) => {
+  const cronSecret = process.env.CRON_SECRET || '';
+  const provided = req.headers['x-cron-secret'];
+  if (!cronSecret || provided !== cronSecret) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  try {
+    const wsSnap = await adminDb.collection('workspaces').get();
+    let totalCreated = 0;
+    let totalEmailed = 0;
+    for (const wsDoc of wsSnap.docs) {
+      const resItem = await evaluateWorkspaceAlerts(adminDb, wsDoc.id, {
+        fallbackOwnerEmail: PRIMARY_OWNER_EMAIL,
+      });
+      totalCreated += resItem.createdCount;
+      totalEmailed += resItem.emailedCount;
+    }
+    res.json({ ok: true, workspacesChecked: wsSnap.docs.length, totalCreated, totalEmailed });
+  } catch (err) {
+    console.error('Cron alerts failed:', err.message);
+    res.status(500).json({ error: 'Daily alerts cron failed.' });
   }
 });
 

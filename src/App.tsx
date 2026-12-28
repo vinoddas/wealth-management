@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { collection, onSnapshot, query, where, type Unsubscribe } from 'firebase/firestore';
 import {
+  Bell,
   CreditCard,
   ExternalLink,
   LayoutDashboard,
@@ -67,10 +68,12 @@ import { SettingsView } from './components/SettingsView';
 import { ShareModal, type SharedMember } from './components/ShareModal';
 import { CategoriesModal, type CategoryInput } from './components/CategoriesModal';
 import { MonthlySummaryModal } from './components/MonthlySummaryModal';
+import { AlertsModal } from './components/AlertsModal';
 import type {
   Account,
   AccountGroup,
   ActiveTab,
+  AlertItem,
   CategorizationRule,
   Category,
   MonthlyBudget,
@@ -133,6 +136,10 @@ export function App() {
     open: boolean;
     tab: 'preview' | 'settings';
   }>({ open: false, tab: 'preview' });
+  const [showAlertsModal, setShowAlertsModal] = useState(false);
+  const [alerts, setAlerts] = useState<AlertItem[]>([]);
+  const [unreadAlertCount, setUnreadAlertCount] = useState(0);
+  const [checkingAlerts, setCheckingAlerts] = useState(false);
   const [showAccountMenu, setShowAccountMenu] = useState(false);
   const [avatarFailed, setAvatarFailed] = useState(false);
   const familyCatsSeededRef = useRef<string | null>(null);
@@ -183,6 +190,25 @@ export function App() {
     }
   }, []);
 
+  const refreshAlerts = useCallback(async () => {
+    if (!auth.currentUser) {
+      setAlerts([]);
+      setUnreadAlertCount(0);
+      return;
+    }
+    try {
+      const headers = await getAuthHeaders();
+      const resp = await fetch('/api/alerts', { headers });
+      if (resp.ok) {
+        const data = await resp.json();
+        setAlerts(Array.isArray(data.alerts) ? data.alerts : []);
+        setUnreadAlertCount(Number(data.unreadCount || 0));
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
   // Auth lifecycle: verify Google Sign-In, then resolve workspace role (owner / editor / viewer / unauthorized)
   useEffect(() => {
     const unsubAuth = onAuthStateChanged(auth, async (u) => {
@@ -200,6 +226,8 @@ export function App() {
         setLiveRules([]);
         setLiveSnapshots([]);
         setPlaidStatus(null);
+        setAlerts([]);
+        setUnreadAlertCount(0);
         return;
       }
 
@@ -237,6 +265,7 @@ export function App() {
 
     const ownerUid = workspaceCtx.workspaceOwnerId;
     refreshPlaidStatus();
+    refreshAlerts();
 
     const unsubs: Unsubscribe[] = [
       onSnapshot(
@@ -582,11 +611,74 @@ export function App() {
           flashStatus('Refreshed accounts and updated today’s net worth snapshot.');
         }
         await refreshPlaidStatus();
+        await refreshAlerts();
       } else {
         flashStatus('Refresh failed. Please check your connection and try again.');
       }
     } finally {
       setSyncing(false);
+    }
+  }
+
+  async function handleCheckAlertsNow() {
+    if (!user) return;
+    setCheckingAlerts(true);
+    try {
+      const headers = await getAuthHeaders();
+      const resp = await fetch('/api/alerts/check', { method: 'POST', headers });
+      if (resp.ok) {
+        const data = await resp.json();
+        setAlerts(Array.isArray(data.alerts) ? data.alerts : []);
+        setUnreadAlertCount(Number(data.unreadCount || 0));
+        flashStatus(
+          data.createdCount > 0
+            ? `Found ${data.createdCount} new ${data.createdCount === 1 ? 'alert' : 'alerts'}.`
+            : 'Alert check complete — no new alerts.'
+        );
+      } else {
+        flashStatus('Alert check failed. Please try again.');
+      }
+    } finally {
+      setCheckingAlerts(false);
+    }
+  }
+
+  async function handleMarkAllAlertsRead() {
+    if (!user) return;
+    setAlerts((prev) => prev.map((a) => ({ ...a, read: true })));
+    setUnreadAlertCount(0);
+    const headers = await getAuthHeaders();
+    await fetch('/api/alerts/mark-all-read', { method: 'POST', headers });
+  }
+
+  async function handleMarkAlertRead(alertId: string) {
+    if (!user) return;
+    setAlerts((prev) => prev.map((a) => (a.id === alertId ? { ...a, read: true } : a)));
+    setUnreadAlertCount((c) => Math.max(0, c - 1));
+    const headers = await getAuthHeaders();
+    await fetch(`/api/alerts/${encodeURIComponent(alertId)}/read`, { method: 'POST', headers });
+  }
+
+  async function handleDismissAlert(alertId: string) {
+    if (!user) return;
+    const target = alerts.find((a) => a.id === alertId);
+    setAlerts((prev) => prev.filter((a) => a.id !== alertId));
+    if (target && !target.read) {
+      setUnreadAlertCount((c) => Math.max(0, c - 1));
+    }
+    const headers = await getAuthHeaders();
+    await fetch(`/api/alerts/${encodeURIComponent(alertId)}/dismiss`, { method: 'POST', headers });
+  }
+
+  function handleNavigateAlert(alert: AlertItem) {
+    if (alert.actionTab === 'transactions') {
+      setQuickFilter(alert.actionFilter === 'needs_review' ? 'needs_review' : 'all');
+      setCategoryFilter('all');
+      setActiveTab('transactions');
+    } else if (alert.actionTab === 'accounts') {
+      setActiveTab('accounts');
+    } else {
+      setActiveTab('overview');
     }
   }
 
@@ -851,13 +943,27 @@ export function App() {
                 </div>
               </div>
             </div>
-            <button
-              onClick={() => setLightTheme((v) => !v)}
-              title="Toggle light/dark theme"
-              className="p-1.5 rounded-lg text-muted hover:text-fg cursor-pointer"
-            >
-              {lightTheme ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => setShowAlertsModal(true)}
+                title={unreadAlertCount > 0 ? `${unreadAlertCount} unread alerts` : 'Alerts'}
+                className="relative p-1.5 rounded-lg text-muted hover:text-fg cursor-pointer"
+              >
+                <Bell className="w-4 h-4" />
+                {unreadAlertCount > 0 && (
+                  <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-[var(--error)] text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                    {unreadAlertCount > 9 ? '9+' : unreadAlertCount}
+                  </span>
+                )}
+              </button>
+              <button
+                onClick={() => setLightTheme((v) => !v)}
+                title="Toggle light/dark theme"
+                className="p-1.5 rounded-lg text-muted hover:text-fg cursor-pointer"
+              >
+                {lightTheme ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+              </button>
+            </div>
           </div>
 
           <nav className="space-y-1">
@@ -968,6 +1074,18 @@ export function App() {
             <span className="font-semibold text-sm">Sampat</span>
           </div>
           <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => setShowAlertsModal(true)}
+              className="relative p-1.5 rounded-lg text-muted cursor-pointer"
+              aria-label="Open alerts"
+            >
+              <Bell className="w-4 h-4" />
+              {unreadAlertCount > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-3.5 px-1 rounded-full bg-[var(--error)] text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                  {unreadAlertCount > 9 ? '9+' : unreadAlertCount}
+                </span>
+              )}
+            </button>
             {isOwner && (
               <button
                 onClick={() => setShowShareModal(true)}
@@ -1262,10 +1380,14 @@ export function App() {
             ownerEmail={workspaceCtx.ownerEmail || user.email || ''}
             sharedMemberCount={sharedMembers.length}
             lightTheme={lightTheme}
+            unreadAlertCount={unreadAlertCount}
+            checkingAlerts={checkingAlerts}
             onToggleTheme={() => setLightTheme((v) => !v)}
             onOpenShareModal={isOwner ? () => setShowShareModal(true) : undefined}
             onOpenCategories={() => openCategoriesModal('list')}
             onOpenSummaryPreview={() => setSummaryModal({ open: true, tab: 'preview' })}
+            onOpenAlertsModal={() => setShowAlertsModal(true)}
+            onCheckAlertsNow={handleCheckAlertsNow}
             onExportBackup={handleExportBackup}
             onStatusMessage={flashStatus}
           />
@@ -1329,6 +1451,23 @@ export function App() {
             </div>
 
             <div className="space-y-1">
+              <button
+                onClick={() => {
+                  setShowAccountMenu(false);
+                  setShowAlertsModal(true);
+                }}
+                className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg hover:bg-[color-mix(in_srgb,var(--fg)_6%,transparent)] cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Bell className="w-3.5 h-3.5 text-[var(--primary)]" />
+                  Alerts
+                </span>
+                {unreadAlertCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full soft-error text-[11px] font-semibold tabular-nums">
+                    {unreadAlertCount}
+                  </span>
+                )}
+              </button>
               <button
                 onClick={() => {
                   setShowAccountMenu(false);
@@ -1432,6 +1571,26 @@ export function App() {
           </div>
         </button>
       </div>
+
+      {/* Alerts Center Modal */}
+      <AlertsModal
+        open={showAlertsModal}
+        alerts={alerts}
+        unreadCount={unreadAlertCount}
+        checking={checkingAlerts}
+        onClose={() => setShowAlertsModal(false)}
+        onCheckNow={handleCheckAlertsNow}
+        onMarkAllRead={handleMarkAllAlertsRead}
+        onMarkRead={handleMarkAlertRead}
+        onDismiss={handleDismissAlert}
+        onNavigateAlert={handleNavigateAlert}
+        onOpenAlertSettings={() => {
+          setActiveTab('settings');
+          setTimeout(() => {
+            document.getElementById('settings-alerts')?.scrollIntoView({ behavior: 'smooth' });
+          }, 80);
+        }}
+      />
 
       {/* Monthly Wealth Summary Modal */}
       <MonthlySummaryModal

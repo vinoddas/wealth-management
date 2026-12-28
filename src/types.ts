@@ -192,4 +192,57 @@ export interface MonthlySummarySettings {
   memberStatuses?: MonthlySummaryMemberStatus[];
 }
 
+export type AlertSeverity = 'urgent' | 'warning' | 'info';
+
+export type AlertRuleKey =
+  | 'largeTransaction'
+  | 'bankReauth'
+  | 'lowCash'
+  | 'duplicateCharge'
+  | 'netWorthSwing'
+  | 'highCreditCard'
+  | 'needsReviewWeekly'
+  | 'recurringHike';
+
+export interface AlertRulesConfig {
+  largeTransaction: { enabled: boolean; email: boolean; thresholdDollars: number };
+  bankReauth: { enabled: boolean; email: boolean };
+  lowCash: { enabled: boolean; email: boolean; thresholdDollars: number };
+  duplicateCharge: { enabled: boolean; email: boolean };
+  netWorthSwing: { enabled: boolean; email: boolean; thresholdPercent: number };
+  highCreditCard: { enabled: boolean; email: boolean; thresholdDollars: number };
+  needsReviewWeekly: { enabled: boolean; email: boolean; minCount: number };
+  recurringHike: {
+    enabled: boolean;
+    email: boolean;
+    minIncreasePercent: number;
+    minIncreaseDollars: number;
+  };
+}
+
+export interface AlertSettings {
+  myEmail: string;
+  inAppEnabled: boolean;
+  emailEnabled: boolean;
+  rules: AlertRulesConfig;
+  emailConfigured: boolean;
+  senderEmail: string;
+}
+
+export interface AlertItem {
+  id: string;
+  ownerId: string;
+  recipientEmail: string;
+  type: AlertRuleKey;
+  severity: AlertSeverity;
+  title: string;
+  message: string;
+  actionTab: 'overview' | 'transactions' | 'accounts';
+  actionFilter?: 'needs_review' | null;
+  read: boolean;
+  dismissed: boolean;
+  emailed: boolean;
+  createdAt: string;
+}
+
 export type ActiveTab = 'overview' | 'transactions' | 'budgets' | 'accounts' | 'settings';
