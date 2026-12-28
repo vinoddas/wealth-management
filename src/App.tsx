@@ -15,10 +15,12 @@ import {
   Moon,
   PieChart,
   PlusCircle,
+  Redo2,
   RefreshCw,
   Settings,
   ShieldCheck,
   Sun,
+  Undo2,
   Users,
 } from 'lucide-react';
 import {
@@ -34,6 +36,7 @@ import {
 } from './firebase';
 import {
   computeWealthSummary,
+  DEFAULT_BUDGET_TARGETS_CENTS,
   DEFAULT_CATEGORIES,
   formatCents,
   getCurrentMonthKey,
@@ -53,11 +56,15 @@ import {
   ensureDefaultCategories,
   ensureMissingDefaultCategories,
   importCsvTransactions,
+  recreateTransaction,
+  restoreRule,
+  restoreTransactionSnapshots,
   saveBudgetTarget,
   saveHistoricalSnapshot,
   saveRuleAndBackfill,
   seedSamplePortfolio,
   splitTransaction,
+  undoSplitTransaction,
   updateAccountBalance,
   updateCategory,
   updateTransaction,
@@ -75,6 +82,7 @@ import { RulesModal, type RuleDraft } from './components/RulesModal';
 import { MonthlySummaryModal } from './components/MonthlySummaryModal';
 import { AlertsModal } from './components/AlertsModal';
 import { useEscapeKey } from './hooks/useEscapeKey';
+import { useUndoStack } from './hooks/useUndoStack';
 import type {
   Account,
   AccountGroup,
@@ -134,7 +142,12 @@ export function App() {
   const [newWorkspaceName, setNewWorkspaceName] = useState('');
   const [createWorkspaceError, setCreateWorkspaceError] = useState<string | null>(null);
   const [authAlert, setAuthAlert] = useState<{ message: string; showExternalLink?: boolean } | null>(null);
-  const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [statusBanner, setStatusBanner] = useState<{
+    message: string;
+    showUndo?: boolean;
+    showRedo?: boolean;
+  } | null>(null);
+  const statusTimerRef = useRef<number | null>(null);
   const [showShareModal, setShowShareModal] = useState(false);
   const [categoriesModal, setCategoriesModal] = useState<{
     open: boolean;
@@ -342,15 +355,40 @@ export function App() {
     }
   }
 
-  function flashStatus(msg: string) {
-    setStatusBanner(msg);
-    setTimeout(() => setStatusBanner((prev) => (prev === msg ? null : prev)), 4500);
-  }
+  const flashStatus = useCallback(
+    (msg: string, opts?: { showUndo?: boolean; showRedo?: boolean }) => {
+      if (statusTimerRef.current) {
+        window.clearTimeout(statusTimerRef.current);
+      }
+      setStatusBanner({
+        message: msg,
+        showUndo: Boolean(opts?.showUndo),
+        showRedo: Boolean(opts?.showRedo),
+      });
+      statusTimerRef.current = window.setTimeout(() => {
+        setStatusBanner(null);
+        statusTimerRef.current = null;
+      }, 5500);
+    },
+    []
+  );
 
   const role = workspaceCtx?.role;
   const isOwner = role === 'owner';
   const canEdit = role === 'owner' || role === 'editor';
   const workspaceOwnerId = workspaceCtx?.workspaceOwnerId || '';
+
+  const undoStack = useUndoStack({
+    enabled: Boolean(user && workspaceCtx?.authorized && canEdit),
+    onStatus: (msg, opts) => {
+      setRulePrompt(null);
+      flashStatus(msg, opts);
+    },
+  });
+
+  useEffect(() => {
+    undoStack.clear();
+  }, [workspaceOwnerId, undoStack.clear]);
 
   function requireEditAccess(): string | null {
     if (!user || !workspaceOwnerId) return null;
@@ -447,9 +485,24 @@ export function App() {
   async function handleUpdateCategory(category: Category, patch: CategoryInput) {
     const ownerUid = requireEditAccess();
     if (!ownerUid) return;
+    const prevPatch: CategoryInput = {
+      name: category.name,
+      group: category.group,
+      defaultType: category.defaultType,
+      color: category.color,
+    };
     await ensureDefaultCategories(ownerUid, liveCategories);
     await updateCategory(ownerUid, category, patch);
-    flashStatus(`Updated category "${patch.name}".`);
+    undoStack.push({
+      label: `Edit category "${patch.name}"`,
+      undo: async () => {
+        await updateCategory(ownerUid, category, prevPatch);
+      },
+      redo: async () => {
+        await updateCategory(ownerUid, category, patch);
+      },
+    });
+    flashStatus(`Updated category "${patch.name}".`, { showUndo: true });
   }
 
   async function handleDeleteCategory(category: Category) {
@@ -493,18 +546,38 @@ export function App() {
   async function handleUpdateTxType(tx: Transaction, newType: TxType) {
     const ownerUid = requireEditAccess();
     if (!ownerUid || tx.ownerId !== ownerUid) return;
-    const patch: Partial<Transaction> = { type: newType, reviewed: true };
+    const prevPatch: Partial<Omit<Transaction, 'id' | 'ownerId'>> = {
+      type: tx.type,
+      categoryId: tx.categoryId,
+      amountCents: tx.amountCents,
+      reviewed: tx.reviewed,
+      userModified: tx.userModified,
+    };
+    const patch: Partial<Omit<Transaction, 'id' | 'ownerId'>> = {
+      type: newType,
+      reviewed: true,
+      userModified: true,
+    };
     if (newType === 'income' && tx.amountCents < 0) patch.amountCents = Math.abs(tx.amountCents);
     if (newType === 'expense' && tx.amountCents > 0) patch.amountCents = -Math.abs(tx.amountCents);
     if (newType === 'transfer' && !['cc_payment', 'inv_transfer'].includes(tx.categoryId)) {
       patch.categoryId = 'cc_payment';
     }
     await updateTransaction(tx.id, patch);
+    undoStack.push({
+      label: `Change "${tx.merchant}" type to ${newType}`,
+      undo: async () => {
+        await updateTransaction(tx.id, prevPatch, { preserveUserModified: true });
+      },
+      redo: async () => {
+        await updateTransaction(tx.id, patch);
+      },
+    });
     const catId = patch.categoryId || tx.categoryId;
     setRulePrompt({
       merchant: tx.merchant,
       accountId: tx.accountId,
-      amountCents: tx.amountCents,
+      amountCents: patch.amountCents ?? tx.amountCents,
       categoryId: catId,
       categoryName: categoryMap.get(catId)?.name || catId,
       type: newType,
@@ -516,16 +589,38 @@ export function App() {
     if (!ownerUid || tx.ownerId !== ownerUid) return;
     const cat = categoryMap.get(categoryId) || recentlyCreatedCatsRef.current.get(categoryId);
     const nextType = cat ? cat.defaultType : tx.type;
-    const patch: Partial<Transaction> = { categoryId, type: nextType, reviewed: true };
+    const prevPatch: Partial<Omit<Transaction, 'id' | 'ownerId'>> = {
+      categoryId: tx.categoryId,
+      type: tx.type,
+      amountCents: tx.amountCents,
+      reviewed: tx.reviewed,
+      userModified: tx.userModified,
+    };
+    const patch: Partial<Omit<Transaction, 'id' | 'ownerId'>> = {
+      categoryId,
+      type: nextType,
+      reviewed: true,
+      userModified: true,
+    };
     if (nextType === 'income' && tx.amountCents < 0) patch.amountCents = Math.abs(tx.amountCents);
     if (nextType === 'expense' && tx.amountCents > 0) patch.amountCents = -Math.abs(tx.amountCents);
     await updateTransaction(tx.id, patch);
+    const catName = cat?.name || categoryId;
+    undoStack.push({
+      label: `Categorize "${tx.merchant}" as ${catName}`,
+      undo: async () => {
+        await updateTransaction(tx.id, prevPatch, { preserveUserModified: true });
+      },
+      redo: async () => {
+        await updateTransaction(tx.id, patch);
+      },
+    });
     setRulePrompt({
       merchant: tx.merchant,
       accountId: tx.accountId,
-      amountCents: tx.amountCents,
+      amountCents: patch.amountCents ?? tx.amountCents,
       categoryId,
-      categoryName: cat?.name || categoryId,
+      categoryName: catName,
       type: nextType,
     });
   }
@@ -533,19 +628,63 @@ export function App() {
   async function handleUpdateTxMeta(tx: Transaction, patch: { merchant?: string; notes?: string }) {
     const ownerUid = requireEditAccess();
     if (!ownerUid || tx.ownerId !== ownerUid) return;
+    const prevPatch: Partial<Omit<Transaction, 'id' | 'ownerId'>> = {
+      merchant: tx.merchant,
+      notes: tx.notes,
+      userModified: tx.userModified,
+    };
     await updateTransaction(tx.id, patch);
+    undoStack.push({
+      label: `Edit "${patch.merchant || tx.merchant}" details`,
+      undo: async () => {
+        await updateTransaction(tx.id, prevPatch, { preserveUserModified: true });
+      },
+      redo: async () => {
+        await updateTransaction(tx.id, patch);
+      },
+    });
+    flashStatus(`Updated "${patch.merchant || tx.merchant}".`, { showUndo: true });
   }
 
   async function handleMarkReviewed(tx: Transaction) {
     const ownerUid = requireEditAccess();
     if (!ownerUid || tx.ownerId !== ownerUid) return;
+    const prevPatch: Partial<Omit<Transaction, 'id' | 'ownerId'>> = {
+      reviewed: tx.reviewed,
+      userModified: tx.userModified,
+    };
     await updateTransaction(tx.id, { reviewed: true });
+    undoStack.push({
+      label: `Mark "${tx.merchant}" reviewed`,
+      undo: async () => {
+        await updateTransaction(tx.id, prevPatch, { preserveUserModified: true });
+      },
+      redo: async () => {
+        await updateTransaction(tx.id, { reviewed: true });
+      },
+    });
+    flashStatus(`Marked "${tx.merchant}" reviewed.`, { showUndo: true });
   }
 
   async function handleDeleteTx(txId: string) {
     if (!requireEditAccess()) return;
+    const target = liveTransactions.find((t) => t.id === txId);
     await deleteTransaction(txId);
-    flashStatus('Transaction deleted.');
+    if (target) {
+      const snapshot = { ...target };
+      undoStack.push({
+        label: `Delete "${snapshot.merchant}"`,
+        undo: async () => {
+          await recreateTransaction(snapshot);
+        },
+        redo: async () => {
+          await deleteTransaction(snapshot.id);
+        },
+      });
+      flashStatus(`Deleted "${snapshot.merchant}".`, { showUndo: true });
+    } else {
+      flashStatus('Transaction deleted.');
+    }
   }
 
   async function handleBulkUpdate(
@@ -553,8 +692,38 @@ export function App() {
     patch: { type?: TxType; categoryId?: string; reviewed?: boolean }
   ) {
     if (!requireEditAccess()) return;
+    const txMap = new Map(liveTransactions.map((t) => [t.id, t]));
+    const beforeSnapshots = ids
+      .map((id) => txMap.get(id))
+      .filter((t): t is Transaction => Boolean(t))
+      .map((t) => ({
+        id: t.id,
+        patch: {
+          categoryId: t.categoryId,
+          type: t.type,
+          amountCents: t.amountCents,
+          reviewed: t.reviewed,
+          userModified: t.userModified,
+        },
+      }));
+    const affectedTxs = ids
+      .map((id) => txMap.get(id))
+      .filter((t): t is Transaction => Boolean(t));
     await bulkUpdateTransactions(ids, patch, liveTransactions);
-    flashStatus(`Updated ${ids.length} transactions.`);
+    if (beforeSnapshots.length > 0) {
+      undoStack.push({
+        label: `Bulk update ${beforeSnapshots.length} transaction${beforeSnapshots.length === 1 ? '' : 's'}`,
+        undo: async () => {
+          await restoreTransactionSnapshots(beforeSnapshots);
+        },
+        redo: async () => {
+          await bulkUpdateTransactions(ids, patch, affectedTxs);
+        },
+      });
+    }
+    flashStatus(`Updated ${ids.length} transaction${ids.length === 1 ? '' : 's'}.`, {
+      showUndo: beforeSnapshots.length > 0,
+    });
   }
 
   async function handleSplitTx(
@@ -563,8 +732,19 @@ export function App() {
   ) {
     const ownerUid = requireEditAccess();
     if (!ownerUid || original.ownerId !== ownerUid) return;
-    await splitTransaction(ownerUid, original, parts);
-    flashStatus(`Split "${original.merchant}" into ${parts.length} entries.`);
+    const originalSnapshot = { ...original };
+    const partsCopy = parts.map((p) => ({ ...p }));
+    let createdIds = await splitTransaction(ownerUid, originalSnapshot, partsCopy);
+    undoStack.push({
+      label: `Split "${originalSnapshot.merchant}"`,
+      undo: async () => {
+        await undoSplitTransaction(originalSnapshot, createdIds);
+      },
+      redo: async () => {
+        createdIds = await splitTransaction(ownerUid, originalSnapshot, partsCopy);
+      },
+    });
+    flashStatus(`Split "${original.merchant}" into ${parts.length} entries.`, { showUndo: true });
   }
 
   async function handleAddManualTx(input: {
@@ -601,17 +781,35 @@ export function App() {
   ) {
     const ownerUid = requireEditAccess();
     if (!ownerUid) return;
-    const { matchedCount } = await saveRuleAndBackfill(
-      ownerUid,
-      input,
-      liveTransactions,
-      liveRules,
-      options
-    );
+    const txSnapshot = [...liveTransactions];
+    const rulesSnapshot = [...liveRules];
+    const result = await saveRuleAndBackfill(ownerUid, input, txSnapshot, rulesSnapshot, options);
+    if (result.ruleId) {
+      undoStack.push({
+        label: `Rule "${input.pattern}" (${result.matchedCount} match${result.matchedCount === 1 ? '' : 'es'})`,
+        undo: async () => {
+          if (result.affectedBefore.length > 0) {
+            await restoreTransactionSnapshots(result.affectedBefore);
+          }
+          if (result.previousRule) {
+            await restoreRule(result.previousRule);
+          } else {
+            await deleteRule(result.ruleId);
+          }
+        },
+        redo: async () => {
+          await saveRuleAndBackfill(ownerUid, input, txSnapshot, rulesSnapshot, {
+            ...options,
+            editRuleId: result.previousRule ? result.ruleId : options.editRuleId,
+          });
+        },
+      });
+    }
     flashStatus(
       options.applyToExisting
-        ? `Rule saved and applied to ${matchedCount} matching transaction${matchedCount === 1 ? '' : 's'}.`
-        : 'Rule saved for future synced transactions.'
+        ? `Rule saved and applied to ${result.matchedCount} matching transaction${result.matchedCount === 1 ? '' : 's'}.`
+        : 'Rule saved for future synced transactions.',
+      { showUndo: Boolean(result.ruleId) }
     );
   }
 
@@ -1453,8 +1651,32 @@ export function App() {
 
         {/* Status Toast Banner */}
         {statusBanner && (
-          <div className="px-3.5 py-2.5 rounded-xl soft-success border border-[var(--success)] text-xs font-medium">
-            {statusBanner}
+          <div className="px-3.5 py-2.5 rounded-xl soft-success border border-[var(--success)] text-xs font-medium flex flex-wrap items-center justify-between gap-2">
+            <span>{statusBanner.message}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              {statusBanner.showUndo && undoStack.canUndo && (
+                <button
+                  type="button"
+                  disabled={undoStack.busy}
+                  onClick={() => undoStack.undo()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--card)] border border-theme text-fg hover:border-[var(--primary)] cursor-pointer disabled:opacity-50"
+                >
+                  <Undo2 className="w-3.5 h-3.5" />
+                  Undo
+                </button>
+              )}
+              {statusBanner.showRedo && undoStack.canRedo && (
+                <button
+                  type="button"
+                  disabled={undoStack.busy}
+                  onClick={() => undoStack.redo()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--card)] border border-theme text-fg hover:border-[var(--primary)] cursor-pointer disabled:opacity-50"
+                >
+                  <Redo2 className="w-3.5 h-3.5" />
+                  Redo
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -1600,8 +1822,22 @@ export function App() {
             onUpdateBudgetTarget={async (slug, targetCents) => {
               const ownerUid = requireEditAccess();
               if (!ownerUid) return;
-              await saveBudgetTarget(ownerUid, monthKey, currentBudget, slug, targetCents);
-              flashStatus('Budget target saved.');
+              const prevTargets = currentBudget?.targets || DEFAULT_BUDGET_TARGETS_CENTS;
+              const prevCents = prevTargets[slug] ?? 0;
+              const budgetSnapshot = currentBudget;
+              const mk = monthKey;
+              await saveBudgetTarget(ownerUid, mk, budgetSnapshot, slug, targetCents);
+              const catName = categoryMap.get(slug)?.name || slug;
+              undoStack.push({
+                label: `Update "${catName}" budget`,
+                undo: async () => {
+                  await saveBudgetTarget(ownerUid, mk, budgetSnapshot, slug, prevCents);
+                },
+                redo: async () => {
+                  await saveBudgetTarget(ownerUid, mk, budgetSnapshot, slug, targetCents);
+                },
+              });
+              flashStatus('Budget target saved.', { showUndo: true });
             }}
             onOpenCategories={openCategoriesModal}
             onInspectCategory={(slug) => {
@@ -1643,8 +1879,24 @@ export function App() {
             onUpdateManualBalance={async (accId, dollars) => {
               const ownerUid = requireEditAccess();
               if (!ownerUid) return;
-              await updateAccountBalance(ownerUid, accId, dollars, liveAccounts);
-              flashStatus('Updated account balance and Net Worth.');
+              const targetAcc = liveAccounts.find((a) => a.id === accId);
+              const prevDollars = targetAcc ? targetAcc.balanceCents / 100 : undefined;
+              const accountsSnapshot = [...liveAccounts];
+              await updateAccountBalance(ownerUid, accId, dollars, accountsSnapshot);
+              if (targetAcc && prevDollars !== undefined) {
+                undoStack.push({
+                  label: `Update "${targetAcc.name}" balance`,
+                  undo: async () => {
+                    await updateAccountBalance(ownerUid, accId, prevDollars, accountsSnapshot);
+                  },
+                  redo: async () => {
+                    await updateAccountBalance(ownerUid, accId, dollars, accountsSnapshot);
+                  },
+                });
+              }
+              flashStatus('Updated account balance and Net Worth.', {
+                showUndo: Boolean(targetAcc),
+              });
             }}
             onDeleteAccount={async (accId) => {
               if (!isOwner) {
@@ -1743,6 +1995,17 @@ export function App() {
                 >
                   Customize Rule...
                 </button>
+                {undoStack.canUndo && (
+                  <button
+                    disabled={undoStack.busy}
+                    onClick={() => undoStack.undo()}
+                    title="Undo this change (Ctrl+Z)"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-theme surface-bg hover:border-[var(--primary)] cursor-pointer disabled:opacity-50"
+                  >
+                    <Undo2 className="w-3.5 h-3.5" />
+                    Undo
+                  </button>
+                )}
                 <button
                   onClick={() => setRulePrompt(null)}
                   className="px-2 py-1 text-muted hover:text-fg cursor-pointer"
@@ -1948,8 +2211,23 @@ export function App() {
         onSaveRule={handleSaveRule}
         onDeleteRule={async (ruleId) => {
           if (!requireEditAccess()) return;
+          const deleted = liveRules.find((r) => r.id === ruleId);
           await deleteRule(ruleId);
-          flashStatus('Rule removed.');
+          if (deleted) {
+            const snapshot = { ...deleted };
+            undoStack.push({
+              label: `Delete rule "${snapshot.pattern}"`,
+              undo: async () => {
+                await restoreRule(snapshot);
+              },
+              redo: async () => {
+                await deleteRule(snapshot.id);
+              },
+            });
+            flashStatus(`Removed rule "${snapshot.pattern}".`, { showUndo: true });
+          } else {
+            flashStatus('Rule removed.');
+          }
         }}
         onOpenCategories={openCategoriesModal}
       />

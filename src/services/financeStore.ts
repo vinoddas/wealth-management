@@ -99,16 +99,77 @@ export async function clearUserCollections(ownerId: string): Promise<void> {
 
 export async function updateTransaction(
   txId: string,
-  patch: Partial<Omit<Transaction, 'id' | 'ownerId'>>
+  patch: Partial<Omit<Transaction, 'id' | 'ownerId'>>,
+  options: { preserveUserModified?: boolean } = {}
 ): Promise<void> {
   try {
-    await updateDoc(doc(db, 'transactions', txId), {
+    const payload: Record<string, unknown> = {
       ...patch,
-      userModified: true,
       updatedAt: new Date().toISOString(),
-    });
+    };
+    if (!options.preserveUserModified && patch.userModified === undefined) {
+      payload.userModified = true;
+    }
+    await updateDoc(doc(db, 'transactions', txId), payload);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `transactions/${txId}`);
+  }
+}
+
+export async function restoreTransactionSnapshots(
+  snapshots: Array<{
+    id: string;
+    patch: Partial<Omit<Transaction, 'id' | 'ownerId'>>;
+  }>
+): Promise<void> {
+  if (snapshots.length === 0) return;
+  const nowIso = new Date().toISOString();
+  try {
+    for (let i = 0; i < snapshots.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const item of snapshots.slice(i, i + 400)) {
+        batch.update(doc(db, 'transactions', item.id), {
+          ...item.patch,
+          updatedAt: nowIso,
+        });
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, 'transactions');
+  }
+}
+
+function sanitizeTransactionForCreate(tx: Transaction): Omit<Transaction, 'id'> {
+  const nowIso = new Date().toISOString();
+  const payload: Omit<Transaction, 'id'> = {
+    ownerId: tx.ownerId,
+    accountId: tx.accountId,
+    date: tx.date,
+    monthKey: tx.monthKey || tx.date.slice(0, 7),
+    merchant: (tx.merchant || 'Transaction').slice(0, 160),
+    rawName: (tx.rawName || tx.merchant || 'Transaction').slice(0, 240),
+    type: tx.type,
+    categoryId: tx.categoryId,
+    amountCents: Math.round(tx.amountCents),
+    pending: Boolean(tx.pending),
+    reviewed: Boolean(tx.reviewed),
+    userModified: Boolean(tx.userModified),
+    isSplit: Boolean(tx.isSplit),
+    notes: (tx.notes || '').slice(0, 500),
+    updatedAt: nowIso,
+  };
+  // Omit Plaid-only provenance fields (externalId, pendingTransactionId) so client create always satisfies firestore.rules
+  if (tx.parentTxId) payload.parentTxId = tx.parentTxId;
+  if (tx.transferPairId) payload.transferPairId = tx.transferPairId;
+  return payload;
+}
+
+export async function recreateTransaction(tx: Transaction): Promise<void> {
+  try {
+    await setDoc(doc(db, 'transactions', tx.id), sanitizeTransactionForCreate(tx));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `transactions/${tx.id}`);
   }
 }
 
@@ -169,29 +230,31 @@ export async function bulkUpdateTransactions(
   const nowIso = new Date().toISOString();
   const map = new Map(allTransactions.map((t) => [t.id, t]));
   try {
-    const batch = writeBatch(db);
-    for (const id of txIds) {
-      const existing = map.get(id);
-      if (!existing) continue;
-      const updates: Record<string, unknown> = {
-        reviewed: patch.reviewed ?? true,
-        userModified: true,
-        updatedAt: nowIso,
-      };
-      if (patch.type) {
-        updates.type = patch.type;
-        if (patch.type === 'income' && existing.amountCents < 0) {
-          updates.amountCents = Math.abs(existing.amountCents);
-        } else if (patch.type === 'expense' && existing.amountCents > 0) {
-          updates.amountCents = -Math.abs(existing.amountCents);
+    for (let i = 0; i < txIds.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const id of txIds.slice(i, i + 400)) {
+        const existing = map.get(id);
+        if (!existing) continue;
+        const updates: Record<string, unknown> = {
+          reviewed: patch.reviewed ?? true,
+          userModified: true,
+          updatedAt: nowIso,
+        };
+        if (patch.type) {
+          updates.type = patch.type;
+          if (patch.type === 'income' && existing.amountCents < 0) {
+            updates.amountCents = Math.abs(existing.amountCents);
+          } else if (patch.type === 'expense' && existing.amountCents > 0) {
+            updates.amountCents = -Math.abs(existing.amountCents);
+          }
         }
+        if (patch.categoryId) {
+          updates.categoryId = patch.categoryId;
+        }
+        batch.update(doc(db, 'transactions', id), updates);
       }
-      if (patch.categoryId) {
-        updates.categoryId = patch.categoryId;
-      }
-      batch.update(doc(db, 'transactions', id), updates);
+      await batch.commit();
     }
-    await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, 'transactions');
   }
@@ -201,14 +264,17 @@ export async function splitTransaction(
   ownerId: string,
   original: Transaction,
   parts: { categoryId: string; amountCents: number; notes?: string }[]
-): Promise<void> {
+): Promise<string[]> {
   const nowIso = new Date().toISOString();
   const sign = original.amountCents < 0 ? -1 : 1;
+  const ts = Date.now();
+  const createdIds: string[] = [];
   try {
     const batch = writeBatch(db);
     batch.delete(doc(db, 'transactions', original.id));
     parts.forEach((p, idx) => {
-      const newId = `${original.id}_split_${idx + 1}_${Date.now()}`;
+      const newId = `${original.id}_split_${idx + 1}_${ts}`;
+      createdIds.push(newId);
       const newTx: Omit<Transaction, 'id'> = {
         ownerId,
         accountId: original.accountId,
@@ -230,9 +296,36 @@ export async function splitTransaction(
       batch.set(doc(db, 'transactions', newId), newTx);
     });
     await batch.commit();
+    return createdIds;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `transactions/${original.id}`);
   }
+}
+
+export async function undoSplitTransaction(
+  original: Transaction,
+  createdChildIds: string[]
+): Promise<void> {
+  try {
+    const batch = writeBatch(db);
+    for (const childId of createdChildIds) {
+      batch.delete(doc(db, 'transactions', childId));
+    }
+    batch.set(doc(db, 'transactions', original.id), sanitizeTransactionForCreate(original));
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `transactions/${original.id}`);
+  }
+}
+
+export interface SavedRuleResult {
+  matchedCount: number;
+  ruleId: string;
+  previousRule: CategorizationRule | null;
+  affectedBefore: Array<{
+    id: string;
+    patch: Partial<Omit<Transaction, 'id' | 'ownerId'>>;
+  }>;
 }
 
 export async function saveRuleAndBackfill(
@@ -241,9 +334,11 @@ export async function saveRuleAndBackfill(
   transactions: Transaction[],
   existingRules: CategorizationRule[],
   options: { editRuleId?: string; applyToExisting?: boolean } = {}
-): Promise<{ matchedCount: number; ruleId: string }> {
+): Promise<SavedRuleResult> {
   const normalized = input.pattern.trim().toUpperCase().slice(0, 120);
-  if (!normalized) return { matchedCount: 0, ruleId: '' };
+  if (!normalized) {
+    return { matchedCount: 0, ruleId: '', previousRule: null, affectedBefore: [] };
+  }
 
   const matchType = input.matchType || 'exact';
   const accountId = (input.accountId || '').trim();
@@ -298,6 +393,19 @@ export async function saveRuleAndBackfill(
   if (minAmountCents !== undefined) ruleDocData.minAmountCents = minAmountCents;
   if (maxAmountCents !== undefined) ruleDocData.maxAmountCents = maxAmountCents;
 
+  const affectedBefore = shouldApply
+    ? matches.map((tx) => ({
+        id: tx.id,
+        patch: {
+          categoryId: tx.categoryId,
+          type: tx.type,
+          amountCents: tx.amountCents,
+          reviewed: tx.reviewed,
+          userModified: tx.userModified,
+        },
+      }))
+    : [];
+
   try {
     // Save/replace the rule doc cleanly (setDoc overwrites removed optional fields)
     await setDoc(doc(db, 'rules', ruleId), ruleDocData);
@@ -326,9 +434,36 @@ export async function saveRuleAndBackfill(
       }
     }
 
-    return { matchedCount: shouldApply ? matches.length : 0, ruleId };
+    return {
+      matchedCount: shouldApply ? matches.length : 0,
+      ruleId,
+      previousRule: existing ? { ...existing } : null,
+      affectedBefore,
+    };
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, 'rules');
+  }
+}
+
+export async function restoreRule(rule: CategorizationRule): Promise<void> {
+  const payload: Record<string, unknown> = {
+    ownerId: rule.ownerId,
+    pattern: rule.pattern,
+    setCategoryId: rule.setCategoryId,
+    setType: rule.setType,
+    appliedCount: Math.max(0, Math.round(rule.appliedCount || 0)),
+    createdAt: rule.createdAt || new Date().toISOString(),
+  };
+  if (rule.matchType) payload.matchType = rule.matchType;
+  if (rule.accountId) payload.accountId = rule.accountId;
+  if (rule.direction && rule.direction !== 'any') payload.direction = rule.direction;
+  if (typeof rule.minAmountCents === 'number') payload.minAmountCents = rule.minAmountCents;
+  if (typeof rule.maxAmountCents === 'number') payload.maxAmountCents = rule.maxAmountCents;
+
+  try {
+    await setDoc(doc(db, 'rules', rule.id), payload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `rules/${rule.id}`);
   }
 }
 
