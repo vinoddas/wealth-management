@@ -599,10 +599,179 @@ async function runPlaidConnectionSync(ownerId, connectionDoc, { forceRefresh = f
     { merge: true }
   );
 
+  // 5b. Automatically pair high-confidence opposite-sign internal transfers across accounts
+  let pairedCount = 0;
+  if (addedCount > 0 || modifiedCount > 0) {
+    pairedCount = await autoPairWorkspaceTransfers(ownerId).catch((err) => {
+      console.warn('Auto-pair transfers warning:', err.message);
+      return 0;
+    });
+  }
+
   // 6. Record today's Net Worth snapshot
   await recordDailySnapshot(ownerId);
 
-  return { addedCount, modifiedCount, removedCount, accountsSynced: latestAccounts.length };
+  return { addedCount, modifiedCount, removedCount, pairedCount, accountsSynced: latestAccounts.length };
+}
+
+const SERVER_TRANSFER_KEYWORDS = [
+  'transfer', 'payment', 'autopay', 'auto pay', 'pymt', 'epay', 'e-pay', 'ach',
+  'credit card', 'card pmt', 'thank you', 'online pmt', 'mobile pmt', 'bill pay',
+  'zelle', 'venmo', 'withdrawal', 'deposit', 'move money', 'internal',
+  'robinhood', 'chase', 'vanguard', 'schwab', 'fidelity', 'amex', 'american express',
+  'citi', 'capital one', 'discover', 'apple card', 'bofa', 'bank of america',
+  'wells fargo', 'marcus', 'ally', 'sofi', 'betterment', 'wealthfront',
+];
+
+function parseIsoDateMs(dateStr) {
+  const parts = String(dateStr || '').split('-').map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return 0;
+  return Date.UTC(parts[0], parts[1] - 1, parts[2]);
+}
+
+function txHasTransferSignal(tx, counterpartyAccount) {
+  const hay = `${tx.merchant || ''} ${tx.rawName || ''} ${tx.notes || ''}`.toLowerCase();
+  if (SERVER_TRANSFER_KEYWORDS.some((kw) => hay.includes(kw))) return true;
+  if (counterpartyAccount) {
+    const inst = String(counterpartyAccount.institution || '').trim().toLowerCase();
+    const name = String(counterpartyAccount.name || '').trim().toLowerCase();
+    if (inst.length >= 3 && hay.includes(inst)) return true;
+    const firstWord = name.split(/\s+/)[0] || '';
+    if (firstWord.length >= 4 && hay.includes(firstWord)) return true;
+  }
+  return false;
+}
+
+async function autoPairWorkspaceTransfers(ownerId, maxDays = 5) {
+  const [accSnap, txSnap] = await Promise.all([
+    adminDb.collection('accounts').where('ownerId', '==', ownerId).get(),
+    adminDb.collection('transactions').where('ownerId', '==', ownerId).get(),
+  ]);
+  const accountMap = new Map(accSnap.docs.map((d) => [d.id, d.data()]));
+  const txList = txSnap.docs.map((d) => ({ id: d.id, ref: d.ref, ...d.data() }));
+
+  // Respect already-linked 2-leg transfer pairs
+  const byPairId = new Map();
+  for (const tx of txList) {
+    if (tx.transferPairId && tx.type === 'transfer') {
+      const arr = byPairId.get(tx.transferPairId) || [];
+      arr.push(tx);
+      byPairId.set(tx.transferPairId, arr);
+    }
+  }
+  const claimedIds = new Set();
+  for (const legs of byPairId.values()) {
+    if (legs.length === 2 && legs[0].accountId !== legs[1].accountId) {
+      claimedIds.add(legs[0].id);
+      claimedIds.add(legs[1].id);
+    }
+  }
+
+  const outflowsByAbs = new Map();
+  const inflowsByAbs = new Map();
+  for (const tx of txList) {
+    if (claimedIds.has(tx.id) || tx.isSplit || !tx.amountCents) continue;
+    const abs = Math.abs(tx.amountCents);
+    if (tx.amountCents < 0) {
+      const arr = outflowsByAbs.get(abs) || [];
+      arr.push(tx);
+      outflowsByAbs.set(abs, arr);
+    } else {
+      const arr = inflowsByAbs.get(abs) || [];
+      arr.push(tx);
+      inflowsByAbs.set(abs, arr);
+    }
+  }
+
+  const candidates = [];
+  for (const [absAmount, outflows] of outflowsByAbs.entries()) {
+    const inflows = inflowsByAbs.get(absAmount);
+    if (!inflows || inflows.length === 0) continue;
+    for (const outTx of outflows) {
+      const outMs = parseIsoDateMs(outTx.date);
+      const fromAcc = accountMap.get(outTx.accountId);
+      for (const inTx of inflows) {
+        if (outTx.accountId === inTx.accountId) continue;
+        const diffDays = Math.abs(outMs - parseIsoDateMs(inTx.date)) / 86400000;
+        if (diffDays > maxDays) continue;
+
+        const bothTransfer = outTx.type === 'transfer' && inTx.type === 'transfer';
+        const oneTransfer = !bothTransfer && (outTx.type === 'transfer' || inTx.type === 'transfer');
+        const toAcc = accountMap.get(inTx.accountId);
+        const isDebtLeg =
+          fromAcc?.group === 'Credit Cards' ||
+          toAcc?.group === 'Credit Cards' ||
+          fromAcc?.group === 'Loans' ||
+          toAcc?.group === 'Loans';
+        const keywordMatch = txHasTransferSignal(outTx, toAcc) || txHasTransferSignal(inTx, fromAcc);
+
+        // Conservative auto-pairing rules:
+        // 1. Both already transfers -> link with transferPairId
+        // 2. One is transfer & other was NOT manually edited -> mark other as transfer & link
+        // 3. Neither is transfer -> only auto-pair if NEITHER was manually edited AND strong signal exists
+        const nonTransferLegUserModified =
+          (outTx.type !== 'transfer' && outTx.userModified) ||
+          (inTx.type !== 'transfer' && inTx.userModified);
+
+        if (!bothTransfer && nonTransferLegUserModified) continue;
+        if (!bothTransfer && !oneTransfer && !(keywordMatch || isDebtLeg)) continue;
+
+        let score = 0;
+        if (bothTransfer) score += 1000;
+        else if (oneTransfer) score += 600;
+        if (keywordMatch) score += 200;
+        if (isDebtLeg) score += 100;
+        score += (maxDays - diffDays) * 30;
+        if (outMs <= parseIsoDateMs(inTx.date)) score += 10;
+
+        candidates.push({ outTx, inTx, isDebtLeg, score });
+      }
+    }
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  const updates = [];
+  const nowIso = new Date().toISOString();
+  let pairedCount = 0;
+
+  for (const c of candidates) {
+    if (claimedIds.has(c.outTx.id) || claimedIds.has(c.inTx.id)) continue;
+    claimedIds.add(c.outTx.id);
+    claimedIds.add(c.inTx.id);
+
+    const pairId = `tp_${crypto
+      .createHash('sha256')
+      .update([c.outTx.id, c.inTx.id].sort().join('|'))
+      .digest('hex')
+      .slice(0, 16)}`;
+    const categoryId =
+      c.isDebtLeg || c.outTx.categoryId === 'cc_payment' || c.inTx.categoryId === 'cc_payment'
+        ? 'cc_payment'
+        : 'inv_transfer';
+
+    for (const tx of [c.outTx, c.inTx]) {
+      const nextData = {
+        transferPairId: pairId,
+        updatedAt: nowIso,
+      };
+      if (tx.type !== 'transfer') {
+        nextData.type = 'transfer';
+        nextData.categoryId = categoryId;
+      }
+      updates.push({ ref: tx.ref, data: nextData });
+    }
+    pairedCount++;
+  }
+
+  for (let i = 0; i < updates.length; i += 400) {
+    const batch = adminDb.batch();
+    for (const upd of updates.slice(i, i + 400)) {
+      batch.set(upd.ref, upd.data, { merge: true });
+    }
+    await batch.commit();
+  }
+
+  return pairedCount;
 }
 
 async function recordDailySnapshot(ownerId) {

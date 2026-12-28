@@ -56,6 +56,7 @@ import {
   ensureDefaultCategories,
   ensureMissingDefaultCategories,
   importCsvTransactions,
+  pairTransactionsAsTransfers,
   recreateTransaction,
   restoreRule,
   restoreTransactionSnapshots,
@@ -65,11 +66,13 @@ import {
   seedSamplePortfolio,
   splitTransaction,
   undoSplitTransaction,
+  unpairTransferPair,
   updateAccountBalance,
   updateCategory,
   updateTransaction,
 } from './services/financeStore';
 import { matchesRule, type RuleInput } from './data/ruleMatcher';
+import { pickTransferCategoryId, type TransferPairMatch } from './data/transferMatcher';
 import { OverviewView } from './components/OverviewView';
 import { TransactionsView, type QuickFilter } from './components/TransactionsView';
 import { BudgetsView } from './components/BudgetsView';
@@ -546,17 +549,23 @@ export function App() {
   async function handleUpdateTxType(tx: Transaction, newType: TxType) {
     const ownerUid = requireEditAccess();
     if (!ownerUid || tx.ownerId !== ownerUid) return;
+    const linkedPartner =
+      tx.transferPairId && newType !== 'transfer'
+        ? liveTransactions.find((t) => t.id !== tx.id && t.transferPairId === tx.transferPairId)
+        : undefined;
     const prevPatch: Partial<Omit<Transaction, 'id' | 'ownerId'>> = {
       type: tx.type,
       categoryId: tx.categoryId,
       amountCents: tx.amountCents,
       reviewed: tx.reviewed,
       userModified: tx.userModified,
+      ...(tx.transferPairId ? { transferPairId: tx.transferPairId } : {}),
     };
     const patch: Partial<Omit<Transaction, 'id' | 'ownerId'>> = {
       type: newType,
       reviewed: true,
       userModified: true,
+      ...(tx.transferPairId && newType !== 'transfer' ? { transferPairId: undefined } : {}),
     };
     if (newType === 'income' && tx.amountCents < 0) patch.amountCents = Math.abs(tx.amountCents);
     if (newType === 'expense' && tx.amountCents > 0) patch.amountCents = -Math.abs(tx.amountCents);
@@ -564,13 +573,34 @@ export function App() {
       patch.categoryId = 'cc_payment';
     }
     await updateTransaction(tx.id, patch);
+    if (linkedPartner) {
+      await updateTransaction(
+        linkedPartner.id,
+        { transferPairId: undefined },
+        { preserveUserModified: true }
+      );
+    }
     undoStack.push({
       label: `Change "${tx.merchant}" type to ${newType}`,
       undo: async () => {
         await updateTransaction(tx.id, prevPatch, { preserveUserModified: true });
+        if (linkedPartner && tx.transferPairId) {
+          await updateTransaction(
+            linkedPartner.id,
+            { transferPairId: tx.transferPairId },
+            { preserveUserModified: true }
+          );
+        }
       },
       redo: async () => {
         await updateTransaction(tx.id, patch);
+        if (linkedPartner) {
+          await updateTransaction(
+            linkedPartner.id,
+            { transferPairId: undefined },
+            { preserveUserModified: true }
+          );
+        }
       },
     });
     const catId = patch.categoryId || tx.categoryId;
@@ -582,6 +612,58 @@ export function App() {
       categoryName: categoryMap.get(catId)?.name || catId,
       type: newType,
     });
+  }
+
+  async function handlePairTransfers(pairs: TransferPairMatch[]) {
+    if (!requireEditAccess() || pairs.length === 0) return;
+    const accMap = new Map(liveAccounts.map((a) => [a.id, a]));
+    const payload = pairs.map((p) => ({
+      outflow: p.outflow,
+      inflow: p.inflow,
+      categoryId: pickTransferCategoryId(p.outflow, p.inflow, accMap),
+    }));
+    const beforeSnapshots = await pairTransactionsAsTransfers(payload);
+    if (beforeSnapshots.length > 0) {
+      const label =
+        pairs.length === 1
+          ? `Pair transfer (${formatCents(pairs[0].amountCents)})`
+          : `Pair ${pairs.length} transfer pairs`;
+      undoStack.push({
+        label,
+        undo: async () => {
+          await restoreTransactionSnapshots(beforeSnapshots);
+        },
+        redo: async () => {
+          await pairTransactionsAsTransfers(payload);
+        },
+      });
+    }
+    flashStatus(
+      pairs.length === 1
+        ? `Paired both legs (${formatCents(pairs[0].amountCents)}) as a single Transfer.`
+        : `Paired ${pairs.length} transfer pairs (${pairs.length * 2} transactions) as Transfers.`,
+      { showUndo: beforeSnapshots.length > 0 }
+    );
+  }
+
+  async function handleUnpairTransfer(pair: TransferPairMatch) {
+    if (!requireEditAccess()) return;
+    const beforeSnapshots = await unpairTransferPair(pair.outflow, pair.inflow);
+    if (beforeSnapshots.length > 0) {
+      undoStack.push({
+        label: `Unpair transfer (${formatCents(pair.amountCents)})`,
+        undo: async () => {
+          await restoreTransactionSnapshots(beforeSnapshots);
+        },
+        redo: async () => {
+          await unpairTransferPair(pair.outflow, pair.inflow);
+        },
+      });
+    }
+    flashStatus(
+      `Unpaired ${formatCents(pair.amountCents)} — restored as separate Expense & Income rows.`,
+      { showUndo: beforeSnapshots.length > 0 }
+    );
   }
 
   async function handleUpdateTxCategory(tx: Transaction, categoryId: string) {
@@ -1778,6 +1860,8 @@ export function App() {
             onMarkReviewed={handleMarkReviewed}
             onDeleteTx={handleDeleteTx}
             onBulkUpdate={handleBulkUpdate}
+            onPairTransfers={handlePairTransfers}
+            onUnpairTransfer={handleUnpairTransfer}
             onSplitTx={handleSplitTx}
             onAddManualTx={handleAddManualTx}
             onImportCsv={handleImportCsv}

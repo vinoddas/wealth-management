@@ -1,7 +1,14 @@
 import React, { useMemo, useState } from 'react';
 import {
+  ArrowRight,
+  ArrowRightLeft,
   Check,
+  ChevronDown,
+  ChevronRight,
+  Eye,
+  EyeOff,
   Filter,
+  Link2,
   Plus,
   Scissors,
   Search,
@@ -9,16 +16,17 @@ import {
   Sparkles,
   Tag,
   Trash2,
+  Unlink,
   Upload,
   X,
 } from 'lucide-react';
 import {
-  findTransferPairCandidates,
   formatCents,
   formatSignedCents,
   parseBankCsv,
   type ParsedCsvRow,
 } from '../data/defaults';
+import { analyzeTransferPairs, type TransferPairMatch } from '../data/transferMatcher';
 import { useEscapeKey } from '../hooks/useEscapeKey';
 import { CategorySelect, type OpenCategoriesOptions } from './CategorySelect';
 import type {
@@ -47,6 +55,8 @@ interface TransactionsViewProps {
   onMarkReviewed: (tx: Transaction) => void;
   onDeleteTx: (txId: string) => void;
   onBulkUpdate: (ids: string[], patch: { type?: TxType; categoryId?: string; reviewed?: boolean }) => void;
+  onPairTransfers: (pairs: TransferPairMatch[]) => Promise<void>;
+  onUnpairTransfer: (pair: TransferPairMatch) => Promise<void>;
   onSplitTx: (original: Transaction, parts: { categoryId: string; amountCents: number }[]) => void;
   onAddManualTx: (input: {
     accountId: string;
@@ -62,6 +72,10 @@ interface TransactionsViewProps {
   onOpenRules: () => void;
   onOpenCategories?: (options: OpenCategoriesOptions) => void;
 }
+
+type DisplayRow =
+  | { kind: 'single'; tx: Transaction }
+  | { kind: 'pair'; pair: TransferPairMatch };
 
 export const TransactionsView: React.FC<TransactionsViewProps> = ({
   accounts,
@@ -79,6 +93,8 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
   onMarkReviewed,
   onDeleteTx,
   onBulkUpdate,
+  onPairTransfers,
+  onUnpairTransfer,
   onSplitTx,
   onAddManualTx,
   onImportCsv,
@@ -89,6 +105,17 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
   const [search, setSearch] = useState('');
   const [accountFilter, setAccountFilter] = useState('all');
   const [showMobileFilters, setShowMobileFilters] = useState(false);
+  const [hideTransfers, setHideTransfers] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('sampat_hide_transfers') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [expandedPairKeys, setExpandedPairKeys] = useState<Set<string>>(new Set());
+  const [showSuggestedPreview, setShowSuggestedPreview] = useState(false);
+  const [pairingBusy, setPairingBusy] = useState(false);
+
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkType, setBulkType] = useState<string>('');
   const [bulkCat, setBulkCat] = useState<string>('');
@@ -124,6 +151,27 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
   useEscapeKey(showManualModal, () => setShowManualModal(false));
   useEscapeKey(showCsvModal, () => setShowCsvModal(false));
 
+  function toggleHideTransfers() {
+    setHideTransfers((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('sampat_hide_transfers', String(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  }
+
+  function togglePairExpanded(pairKey: string) {
+    setExpandedPairKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(pairKey)) next.delete(pairKey);
+      else next.add(pairKey);
+      return next;
+    });
+  }
+
   const accountMap = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
   const categoryMap = useMemo(() => new Map(categories.map((c) => [c.slug, c])), [categories]);
 
@@ -142,9 +190,9 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     return Object.entries(groups);
   }, [categories]);
 
-  const transferCandidates = useMemo(
-    () => findTransferPairCandidates(transactions),
-    [transactions]
+  const transferAnalysis = useMemo(
+    () => analyzeTransferPairs(transactions, accounts),
+    [transactions, accounts]
   );
 
   const reviewCount = useMemo(
@@ -152,10 +200,18 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     [transactions]
   );
 
+  const transferCount = useMemo(
+    () => transactions.filter((t) => t.type === 'transfer').length,
+    [transactions]
+  );
+
+  const effectiveHideTransfers = hideTransfers && quickFilter !== 'transfer';
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return [...transactions]
       .filter((t) => {
+        if (effectiveHideTransfers && t.type === 'transfer') return false;
         if (quickFilter === 'needs_review' && t.reviewed) return false;
         if (['expense', 'income', 'transfer'].includes(quickFilter) && t.type !== quickFilter) {
           return false;
@@ -164,13 +220,51 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
         if (accountFilter !== 'all' && t.accountId !== accountFilter) return false;
         if (q) {
           const catName = categoryMap.get(t.categoryId)?.name || '';
-          const hay = `${t.merchant} ${t.rawName} ${t.notes} ${catName}`.toLowerCase();
+          const accName = accountMap.get(t.accountId)?.name || '';
+          const hay = `${t.merchant} ${t.rawName} ${t.notes} ${catName} ${accName}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
       })
       .sort((a, b) => b.date.localeCompare(a.date));
-  }, [transactions, quickFilter, categoryFilter, accountFilter, search, categoryMap]);
+  }, [
+    transactions,
+    effectiveHideTransfers,
+    quickFilter,
+    categoryFilter,
+    accountFilter,
+    search,
+    categoryMap,
+    accountMap,
+  ]);
+
+  // Collapse confirmed/already-transfer pairs into single From -> To rows when viewing All Accounts
+  const { displayRows, collapsedPairCount } = useMemo(() => {
+    if (accountFilter !== 'all') {
+      return {
+        displayRows: filtered.map((tx): DisplayRow => ({ kind: 'single', tx })),
+        collapsedPairCount: 0,
+      };
+    }
+    const visibleIds = new Set(filtered.map((t) => t.id));
+    const emittedPairs = new Set<string>();
+    const rows: DisplayRow[] = [];
+    let pairCount = 0;
+
+    for (const tx of filtered) {
+      const pair = transferAnalysis.collapsedPairByTxId.get(tx.id);
+      if (pair && visibleIds.has(pair.outflow.id) && visibleIds.has(pair.inflow.id)) {
+        if (!emittedPairs.has(pair.pairKey)) {
+          emittedPairs.add(pair.pairKey);
+          rows.push({ kind: 'pair', pair });
+          pairCount++;
+        }
+      } else {
+        rows.push({ kind: 'single', tx });
+      }
+    }
+    return { displayRows: rows, collapsedPairCount: pairCount };
+  }, [filtered, accountFilter, transferAnalysis]);
 
   const { inflowCents, outflowCents } = useMemo(() => {
     let inflow = 0;
@@ -200,10 +294,12 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     }
   }
 
-  function toggleRow(id: string, checked: boolean) {
+  function toggleIds(ids: string[], checked: boolean) {
     const next = new Set(selectedIds);
-    if (checked) next.add(id);
-    else next.delete(id);
+    for (const id of ids) {
+      if (checked) next.add(id);
+      else next.delete(id);
+    }
     setSelectedIds(next);
   }
 
@@ -302,6 +398,117 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
         </div>
       )}
 
+      {/* Smart Transfer Pair Detection Banner */}
+      {canEdit && transferAnalysis.suggestedPairs.length > 0 && (
+        <div className="p-3.5 rounded-xl border border-[var(--primary)]/40 bg-[color-mix(in_srgb,var(--primary)_7%,var(--card))] space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div className="p-1.5 rounded-lg bg-[var(--primary)]/15 text-[var(--primary)] shrink-0 mt-0.5">
+                <ArrowRightLeft className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="font-semibold text-fg">
+                  {transferAnalysis.suggestedPairs.length} matching transfer pair
+                  {transferAnalysis.suggestedPairs.length === 1 ? '' : 's'} detected across accounts
+                </div>
+                <p className="text-muted mt-0.5">
+                  Opposite-sign transactions within 5 days (e.g., bank outflow + credit card or
+                  brokerage inflow). Pairing marks both legs as <strong>Transfer</strong> and
+                  collapses them into one row so they don&apos;t double-count.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowSuggestedPreview((v) => !v)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-theme surface-card text-fg hover:border-[var(--primary)] cursor-pointer transition"
+              >
+                {showSuggestedPreview ? (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" />
+                )}
+                {showSuggestedPreview ? 'Hide preview' : `Preview (${transferAnalysis.suggestedPairs.length})`}
+              </button>
+              <button
+                type="button"
+                disabled={pairingBusy}
+                onClick={async () => {
+                  setPairingBusy(true);
+                  try {
+                    await onPairTransfers(transferAnalysis.suggestedPairs);
+                    setShowSuggestedPreview(false);
+                  } finally {
+                    setPairingBusy(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer transition"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                {pairingBusy
+                  ? 'Pairing...'
+                  : `Pair All (${transferAnalysis.suggestedPairs.length}) as Transfers`}
+              </button>
+            </div>
+          </div>
+
+          {showSuggestedPreview && (
+            <div className="border-t border-theme pt-2.5 space-y-1.5 max-h-60 overflow-y-auto">
+              {transferAnalysis.suggestedPairs.map((pair) => {
+                const fromAcc = accountMap.get(pair.outflow.accountId)?.name || 'Account';
+                const toAcc = accountMap.get(pair.inflow.accountId)?.name || 'Account';
+                return (
+                  <div
+                    key={pair.pairKey}
+                    className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-lg surface-card border border-theme"
+                  >
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span className="text-muted tabular-nums whitespace-nowrap">
+                        {pair.outflow.date === pair.inflow.date
+                          ? pair.outflow.date.slice(5)
+                          : `${pair.outflow.date.slice(5)} → ${pair.inflow.date.slice(5)}`}
+                      </span>
+                      <span className="font-medium text-fg truncate">
+                        {fromAcc} <span className="text-muted">→</span> {toAcc}
+                      </span>
+                      <span className="text-muted truncate max-w-[220px]">
+                        ({pair.outflow.merchant} ↔ {pair.inflow.merchant})
+                      </span>
+                      {pair.isOneSided && (
+                        <span className="px-1.5 py-0.5 rounded soft-warning text-[11px]">
+                          1-sided transfer
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      <span className="font-semibold tabular-nums text-fg">
+                        {formatCents(pair.amountCents)}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={pairingBusy}
+                        onClick={async () => {
+                          setPairingBusy(true);
+                          try {
+                            await onPairTransfers([pair]);
+                          } finally {
+                            setPairingBusy(false);
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-md bg-[var(--primary)]/15 text-[var(--primary)] font-medium hover:bg-[var(--primary)] hover:text-[var(--primary-fg)] cursor-pointer transition"
+                      >
+                        Pair
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Filter Bar */}
       <div className="surface-card border rounded-2xl p-3.5 space-y-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -311,7 +518,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search merchant, bank memo, category, or notes..."
+              placeholder="Search merchant, bank memo, account, category, or notes..."
               className="input-theme w-full rounded-lg pl-8 pr-3 py-1.5 text-xs"
             />
           </div>
@@ -361,7 +568,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                 { id: 'needs_review', label: `Needs Review (${reviewCount})` },
                 { id: 'expense', label: 'Expenses' },
                 { id: 'income', label: 'Income' },
-                { id: 'transfer', label: 'Transfers' },
+                { id: 'transfer', label: `Transfers (${transferCount})` },
               ] as { id: QuickFilter; label: string }[]
             ).map((p) => (
               <button
@@ -376,10 +583,40 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                 {p.label}
               </button>
             ))}
+
+            {quickFilter !== 'transfer' && transferCount > 0 && (
+              <button
+                type="button"
+                onClick={toggleHideTransfers}
+                title={
+                  hideTransfers
+                    ? 'Transfers are hidden in this view. Click to show transfers.'
+                    : 'Hide internal transfers & credit card payments from this view.'
+                }
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer transition ml-1 ${
+                  hideTransfers
+                    ? 'border border-[var(--primary)] bg-[var(--primary)]/12 text-[var(--primary)]'
+                    : 'surface-bg border border-theme text-muted hover:text-fg'
+                }`}
+              >
+                {hideTransfers ? (
+                  <>
+                    <Eye className="w-3 h-3" />
+                    Transfers Hidden
+                  </>
+                ) : (
+                  <>
+                    <EyeOff className="w-3 h-3" />
+                    Hide Transfers
+                  </>
+                )}
+              </button>
+            )}
           </div>
 
           <div className="text-xs text-muted tabular-nums">
-            Showing {filtered.length} · In{' '}
+            Showing {displayRows.length}
+            {collapsedPairCount > 0 ? ` (${collapsedPairCount} paired)` : ''} · In{' '}
             <strong className="text-[var(--success)]">{formatCents(inflowCents, false)}</strong> ·
             Out <strong className="text-fg">{formatCents(outflowCents, false)}</strong>
           </div>
@@ -472,183 +709,382 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border)] text-sm">
-              {filtered.length === 0 ? (
+              {displayRows.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-10 text-center text-xs text-muted">
                     No transactions match your current filters.
                   </td>
                 </tr>
               ) : (
-                filtered.map((tx) => {
-                  const acc = accountMap.get(tx.accountId);
-                  const typeBadge =
-                    tx.type === 'income'
-                      ? 'soft-success'
-                      : tx.type === 'transfer'
-                        ? 'soft-muted'
-                        : 'soft-primary';
-                  const amtColor =
-                    tx.type === 'income'
-                      ? 'text-[var(--success)]'
-                      : tx.type === 'transfer'
-                        ? 'text-muted'
-                        : 'text-fg';
-                  const isEditing = editingTxId === tx.id;
-                  const maybeTransfer = transferCandidates.has(tx.id);
+                displayRows.map((row) => {
+                  const renderSingleRow = (
+                    tx: Transaction,
+                    nestedRole?: 'outflow' | 'inflow'
+                  ) => {
+                    const acc = accountMap.get(tx.accountId);
+                    const typeBadge =
+                      tx.type === 'income'
+                        ? 'soft-success'
+                        : tx.type === 'transfer'
+                          ? 'soft-muted'
+                          : 'soft-primary';
+                    const amtColor =
+                      tx.type === 'income'
+                        ? 'text-[var(--success)]'
+                        : tx.type === 'transfer'
+                          ? 'text-muted'
+                          : 'text-fg';
+                    const isEditing = editingTxId === tx.id;
+                    const suggestedPair = transferAnalysis.suggestedPairByTxId.get(tx.id);
+                    const collapsedPair =
+                      !nestedRole && accountFilter !== 'all'
+                        ? transferAnalysis.collapsedPairByTxId.get(tx.id)
+                        : undefined;
+                    const counterpartyAccName = collapsedPair
+                      ? accountMap.get(
+                          collapsedPair.outflow.id === tx.id
+                            ? collapsedPair.inflow.accountId
+                            : collapsedPair.outflow.accountId
+                        )?.name
+                      : undefined;
+                    const suggestedPartnerAcc = suggestedPair
+                      ? accountMap.get(
+                          suggestedPair.outflow.id === tx.id
+                            ? suggestedPair.inflow.accountId
+                            : suggestedPair.outflow.accountId
+                        )?.name || 'another account'
+                      : undefined;
+                    const suggestedPartnerDate = suggestedPair
+                      ? (suggestedPair.outflow.id === tx.id
+                          ? suggestedPair.inflow.date
+                          : suggestedPair.outflow.date
+                        ).slice(5)
+                      : undefined;
 
-                  return (
-                    <tr
-                      key={tx.id}
-                      className="hover:bg-[color-mix(in_srgb,var(--fg)_3%,transparent)] transition"
-                    >
-                      <td className="py-2.5 pl-4 pr-2">
-                        <input
-                          type="checkbox"
-                          checked={selectedIds.has(tx.id)}
-                          onChange={(e) => toggleRow(tx.id, e.target.checked)}
-                          className="cursor-pointer accent-[var(--primary)]"
-                        />
-                      </td>
-                      <td className="py-2.5 px-2 text-xs text-muted tabular-nums whitespace-nowrap">
-                        {tx.date.slice(5)}
-                      </td>
-                      <td className="py-2.5 px-2 max-w-[240px]">
-                        {isEditing ? (
-                          <div className="space-y-1">
-                            <input
-                              value={editMerchant}
-                              onChange={(e) => setEditMerchant(e.target.value)}
-                              className="input-theme w-full rounded px-2 py-0.5 text-xs"
-                              placeholder="Merchant name"
-                            />
-                            <div className="flex gap-1">
-                              <input
-                                value={editNotes}
-                                onChange={(e) => setEditNotes(e.target.value)}
-                                className="input-theme flex-1 rounded px-2 py-0.5 text-xs"
-                                placeholder="Add note..."
-                              />
-                              <button
-                                onClick={() => {
-                                  onUpdateTxMeta(tx, {
-                                    merchant: editMerchant.trim() || tx.merchant,
-                                    notes: editNotes,
-                                  });
-                                  setEditingTxId(null);
-                                }}
-                                className="px-2 py-0.5 rounded bg-[var(--primary)] text-[var(--primary-fg)] text-xs cursor-pointer"
-                              >
-                                Save
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <div
-                            onDoubleClick={() => {
-                              setEditingTxId(tx.id);
-                              setEditMerchant(tx.merchant);
-                              setEditNotes(tx.notes);
-                            }}
-                            title="Double-click to edit merchant & notes"
-                            className="cursor-text"
-                          >
-                            <div className="flex items-center gap-1.5">
-                              <span className="font-medium truncate">{tx.merchant}</span>
-                              {tx.pending && (
-                                <span className="text-xs px-1.5 py-0.5 rounded soft-muted shrink-0">
-                                  Pending
-                                </span>
-                              )}
-                              {tx.isSplit && (
-                                <span className="text-xs px-1.5 py-0.5 rounded soft-primary shrink-0">
-                                  Split
-                                </span>
-                              )}
-                              {maybeTransfer && (
-                                <button
-                                  onClick={() => onUpdateTxType(tx, 'transfer')}
-                                  title="Matching opposite amount detected in another account. Click to mark as Transfer."
-                                  className="inline-flex items-center gap-1 text-xs px-1.5 py-0.5 rounded soft-warning shrink-0 cursor-pointer"
-                                >
-                                  <Sparkles className="w-3 h-3" />
-                                  Transfer?
-                                </button>
-                              )}
-                            </div>
-                            <div className="text-xs text-muted truncate">
-                              {tx.notes || tx.rawName}
-                            </div>
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-2 text-xs text-muted whitespace-nowrap">
-                        {acc?.name || '—'}
-                      </td>
-                      <td className="py-2.5 px-2">
-                        <select
-                          aria-label={`Type for ${tx.merchant}`}
-                          value={tx.type}
-                          onChange={(e) => onUpdateTxType(tx, e.target.value as TxType)}
-                          className={`rounded-full px-2.5 py-1 text-xs font-medium border-0 cursor-pointer ${typeBadge}`}
-                        >
-                          <option value="expense">Expense</option>
-                          <option value="income">Income</option>
-                          <option value="transfer">Transfer</option>
-                        </select>
-                      </td>
-                      <td className="py-2.5 px-2">
-                        <CategorySelect
-                          ariaLabel={`Category for ${tx.merchant}`}
-                          value={tx.categoryId}
-                          categories={categories}
-                          groupedCategories={groupedCategories}
-                          canEdit={canEdit}
-                          onOpenCategories={onOpenCategories}
-                          onChange={(slug) => onUpdateTxCategory(tx, slug)}
-                          className={`input-theme rounded-lg px-2 py-1 text-xs cursor-pointer ${
-                            tx.categoryId === 'uncategorized' ? 'border-[var(--warning)]' : ''
-                          }`}
-                        />
-                      </td>
-                      <td
-                        className={`py-2.5 px-2 text-right font-semibold tabular-nums whitespace-nowrap ${amtColor}`}
+                    return (
+                      <tr
+                        key={nestedRole ? `nested_${tx.id}` : tx.id}
+                        className={
+                          nestedRole
+                            ? 'bg-[color-mix(in_srgb,var(--primary)_4%,transparent)] hover:bg-[color-mix(in_srgb,var(--primary)_8%,transparent)] transition'
+                            : 'hover:bg-[color-mix(in_srgb,var(--fg)_3%,transparent)] transition'
+                        }
                       >
-                        {tx.type === 'income'
-                          ? formatSignedCents(Math.abs(tx.amountCents))
-                          : formatCents(tx.amountCents)}
-                      </td>
-                      <td className="py-2.5 pl-2 pr-4 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            onClick={() => openSplit(tx)}
-                            title="Split transaction"
-                            className="p-1.5 rounded-md text-xs border border-theme surface-bg hover:opacity-80 cursor-pointer"
-                          >
-                            <Scissors className="w-3.5 h-3.5" />
-                          </button>
-                          {tx.reviewed ? (
-                            <span title="Reviewed" className="px-1.5 text-xs text-muted">
-                              ✓
+                        <td className="py-2.5 pl-4 pr-2">
+                          <input
+                            type="checkbox"
+                            checked={selectedIds.has(tx.id)}
+                            onChange={(e) => toggleIds([tx.id], e.target.checked)}
+                            className="cursor-pointer accent-[var(--primary)]"
+                          />
+                        </td>
+                        <td className="py-2.5 px-2 text-xs text-muted tabular-nums whitespace-nowrap">
+                          {nestedRole ? (
+                            <span className="inline-flex items-center gap-1 pl-2">
+                              <span className="text-[10px] opacity-60">↳</span>
+                              {tx.date.slice(5)}
                             </span>
                           ) : (
-                            <button
-                              onClick={() => onMarkReviewed(tx)}
-                              title="Approve & mark reviewed"
-                              className="px-2 py-1 rounded-md text-xs font-medium soft-success cursor-pointer"
-                            >
-                              Review
-                            </button>
+                            tx.date.slice(5)
                           )}
-                          <button
-                            onClick={() => onDeleteTx(tx.id)}
-                            title="Delete transaction"
-                            className="p-1.5 rounded-md text-muted hover:text-[var(--error)] cursor-pointer"
+                        </td>
+                        <td className="py-2.5 px-2 max-w-[260px]">
+                          {isEditing ? (
+                            <div className="space-y-1">
+                              <input
+                                value={editMerchant}
+                                onChange={(e) => setEditMerchant(e.target.value)}
+                                className="input-theme w-full rounded px-2 py-0.5 text-xs"
+                                placeholder="Merchant name"
+                              />
+                              <div className="flex gap-1">
+                                <input
+                                  value={editNotes}
+                                  onChange={(e) => setEditNotes(e.target.value)}
+                                  className="input-theme flex-1 rounded px-2 py-0.5 text-xs"
+                                  placeholder="Add note..."
+                                />
+                                <button
+                                  onClick={() => {
+                                    onUpdateTxMeta(tx, {
+                                      merchant: editMerchant.trim() || tx.merchant,
+                                      notes: editNotes,
+                                    });
+                                    setEditingTxId(null);
+                                  }}
+                                  className="px-2 py-0.5 rounded bg-[var(--primary)] text-[var(--primary-fg)] text-xs cursor-pointer"
+                                >
+                                  Save
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div
+                              onDoubleClick={() => {
+                                setEditingTxId(tx.id);
+                                setEditMerchant(tx.merchant);
+                                setEditNotes(tx.notes);
+                              }}
+                              title="Double-click to edit merchant & notes"
+                              className={`cursor-text ${nestedRole ? 'pl-3' : ''}`}
+                            >
+                              <div className="flex items-center gap-1.5">
+                                {nestedRole && (
+                                  <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded soft-muted shrink-0">
+                                    {nestedRole === 'outflow' ? 'From' : 'To'}
+                                  </span>
+                                )}
+                                <span className="font-medium truncate">{tx.merchant}</span>
+                                {tx.pending && (
+                                  <span className="text-xs px-1.5 py-0.5 rounded soft-muted shrink-0">
+                                    Pending
+                                  </span>
+                                )}
+                                {tx.isSplit && (
+                                  <span className="text-xs px-1.5 py-0.5 rounded soft-primary shrink-0">
+                                    Split
+                                  </span>
+                                )}
+                                {counterpartyAccName && (
+                                  <span
+                                    title={`Paired transfer with ${counterpartyAccName}`}
+                                    className="inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded soft-muted shrink-0"
+                                  >
+                                    <ArrowRightLeft className="w-2.5 h-2.5" />
+                                    {tx.amountCents < 0 ? 'To' : 'From'} {counterpartyAccName}
+                                  </span>
+                                )}
+                                {suggestedPair && canEdit && (
+                                  <button
+                                    onClick={() => onPairTransfers([suggestedPair])}
+                                    title={`Matches opposite amount in ${suggestedPartnerAcc} on ${suggestedPartnerDate}. Click to pair both legs as Transfer.`}
+                                    className="inline-flex items-center gap-1 text-xs px-1.5 py-0.5 rounded soft-warning shrink-0 cursor-pointer hover:opacity-90"
+                                  >
+                                    <Sparkles className="w-3 h-3" />
+                                    Pair Transfer?
+                                  </button>
+                                )}
+                              </div>
+                              <div className="text-xs text-muted truncate">
+                                {tx.notes || tx.rawName}
+                              </div>
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-2 text-xs text-muted whitespace-nowrap">
+                          {acc?.name || '—'}
+                        </td>
+                        <td className="py-2.5 px-2">
+                          <select
+                            aria-label={`Type for ${tx.merchant}`}
+                            value={tx.type}
+                            onChange={(e) => onUpdateTxType(tx, e.target.value as TxType)}
+                            className={`rounded-full px-2.5 py-1 text-xs font-medium border-0 cursor-pointer ${typeBadge}`}
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <option value="expense">Expense</option>
+                            <option value="income">Income</option>
+                            <option value="transfer">Transfer</option>
+                          </select>
+                        </td>
+                        <td className="py-2.5 px-2">
+                          <CategorySelect
+                            ariaLabel={`Category for ${tx.merchant}`}
+                            value={tx.categoryId}
+                            categories={categories}
+                            groupedCategories={groupedCategories}
+                            canEdit={canEdit}
+                            onOpenCategories={onOpenCategories}
+                            onChange={(slug) => onUpdateTxCategory(tx, slug)}
+                            className={`input-theme rounded-lg px-2 py-1 text-xs cursor-pointer ${
+                              tx.categoryId === 'uncategorized' ? 'border-[var(--warning)]' : ''
+                            }`}
+                          />
+                        </td>
+                        <td
+                          className={`py-2.5 px-2 text-right font-semibold tabular-nums whitespace-nowrap ${amtColor}`}
+                        >
+                          {tx.type === 'income'
+                            ? formatSignedCents(Math.abs(tx.amountCents))
+                            : formatCents(tx.amountCents)}
+                        </td>
+                        <td className="py-2.5 pl-2 pr-4 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              onClick={() => openSplit(tx)}
+                              title="Split transaction"
+                              className="p-1.5 rounded-md text-xs border border-theme surface-bg hover:opacity-80 cursor-pointer"
+                            >
+                              <Scissors className="w-3.5 h-3.5" />
+                            </button>
+                            {tx.reviewed ? (
+                              <span title="Reviewed" className="px-1.5 text-xs text-muted">
+                                ✓
+                              </span>
+                            ) : (
+                              <button
+                                onClick={() => onMarkReviewed(tx)}
+                                title="Approve & mark reviewed"
+                                className="px-2 py-1 rounded-md text-xs font-medium soft-success cursor-pointer"
+                              >
+                                Review
+                              </button>
+                            )}
+                            <button
+                              onClick={() => onDeleteTx(tx.id)}
+                              title="Delete transaction"
+                              className="p-1.5 rounded-md text-muted hover:text-[var(--error)] cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  };
+
+                  if (row.kind === 'single') {
+                    return renderSingleRow(row.tx);
+                  }
+
+                  const { pair } = row;
+                  const { outflow, inflow } = pair;
+                  const isExpanded = expandedPairKeys.has(pair.pairKey);
+                  const fromAcc = accountMap.get(outflow.accountId)?.name || 'Account';
+                  const toAcc = accountMap.get(inflow.accountId)?.name || 'Account';
+                  const bothSelected =
+                    selectedIds.has(outflow.id) && selectedIds.has(inflow.id);
+                  const bothReviewed = outflow.reviewed && inflow.reviewed;
+                  const dateLabel =
+                    outflow.date === inflow.date
+                      ? outflow.date.slice(5)
+                      : `${outflow.date.slice(5)} → ${inflow.date.slice(5)}`;
+
+                  return (
+                    <React.Fragment key={pair.pairKey}>
+                      <tr className="hover:bg-[color-mix(in_srgb,var(--fg)_3%,transparent)] transition">
+                        <td className="py-2.5 pl-4 pr-2">
+                          <input
+                            type="checkbox"
+                            checked={bothSelected}
+                            onChange={(e) =>
+                              toggleIds([outflow.id, inflow.id], e.target.checked)
+                            }
+                            className="cursor-pointer accent-[var(--primary)]"
+                          />
+                        </td>
+                        <td
+                          className="py-2.5 px-2 text-xs text-muted tabular-nums whitespace-nowrap"
+                          title={`Outflow ${outflow.date} · Inflow ${inflow.date}`}
+                        >
+                          {dateLabel}
+                        </td>
+                        <td className="py-2.5 px-2 max-w-[260px]">
+                          <button
+                            type="button"
+                            onClick={() => togglePairExpanded(pair.pairKey)}
+                            className="text-left w-full group cursor-pointer"
+                            title="Click to inspect or edit both legs of this transfer"
+                          >
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-muted group-hover:text-fg transition shrink-0">
+                                {isExpanded ? (
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                ) : (
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                )}
+                              </span>
+                              <ArrowRightLeft className="w-3.5 h-3.5 text-[var(--primary)] shrink-0" />
+                              <span className="font-medium text-fg truncate">
+                                {fromAcc}
+                              </span>
+                              <ArrowRight className="w-3 h-3 text-muted shrink-0" />
+                              <span className="font-medium text-fg truncate">
+                                {toAcc}
+                              </span>
+                            </div>
+                            <div className="text-xs text-muted truncate pl-5">
+                              {outflow.merchant === inflow.merchant
+                                ? outflow.merchant
+                                : `${outflow.merchant} ↔ ${inflow.merchant}`}
+                            </div>
                           </button>
-                        </div>
-                      </td>
-                    </tr>
+                        </td>
+                        <td className="py-2.5 px-2 text-xs text-muted whitespace-nowrap">
+                          <span className="inline-flex items-center gap-1">
+                            <span className="px-1.5 py-0.5 rounded soft-muted text-[11px]">
+                              2 legs
+                            </span>
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-2">
+                          <span
+                            title={
+                              pair.status === 'linked'
+                                ? 'Linked internal transfer (excluded from income & spending)'
+                                : 'Matched transfer pair (excluded from income & spending)'
+                            }
+                            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium soft-muted"
+                          >
+                            <Link2 className="w-3 h-3" />
+                            Transfer
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-2">
+                          <CategorySelect
+                            ariaLabel={`Category for transfer ${fromAcc} to ${toAcc}`}
+                            value={outflow.categoryId}
+                            categories={categories}
+                            groupedCategories={groupedCategories}
+                            canEdit={canEdit}
+                            onOpenCategories={onOpenCategories}
+                            onChange={(slug) =>
+                              onBulkUpdate([outflow.id, inflow.id], {
+                                categoryId: slug,
+                                reviewed: true,
+                              })
+                            }
+                            className="input-theme rounded-lg px-2 py-1 text-xs cursor-pointer"
+                          />
+                        </td>
+                        <td className="py-2.5 px-2 text-right font-semibold tabular-nums whitespace-nowrap text-muted">
+                          {formatCents(pair.amountCents)}
+                        </td>
+                        <td className="py-2.5 pl-2 pr-4 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            {bothReviewed ? (
+                              <span title="Both legs reviewed" className="px-1.5 text-xs text-muted">
+                                ✓
+                              </span>
+                            ) : (
+                              <button
+                                onClick={() =>
+                                  onBulkUpdate([outflow.id, inflow.id], { reviewed: true })
+                                }
+                                title="Approve & mark both legs reviewed"
+                                className="px-2 py-1 rounded-md text-xs font-medium soft-success cursor-pointer"
+                              >
+                                Review
+                              </button>
+                            )}
+                            {canEdit && (
+                              <button
+                                onClick={() => onUnpairTransfer(pair)}
+                                title="Not a transfer? Unpair into separate Expense & Income rows"
+                                className="p-1.5 rounded-md text-muted hover:text-[var(--warning)] cursor-pointer"
+                              >
+                                <Unlink className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                      {isExpanded && (
+                        <>
+                          {renderSingleRow(outflow, 'outflow')}
+                          {renderSingleRow(inflow, 'inflow')}
+                        </>
+                      )}
+                    </React.Fragment>
                   );
                 })
               )}

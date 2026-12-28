@@ -1,6 +1,7 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDocs,
   query,
@@ -24,6 +25,7 @@ import {
   resolveRuleMatchType,
   type RuleInput,
 } from '../data/ruleMatcher';
+import { generateTransferPairId } from '../data/transferMatcher';
 import type {
   Account,
   AccountGroup,
@@ -97,6 +99,20 @@ export async function clearUserCollections(ownerId: string): Promise<void> {
   }
 }
 
+function serializeTxPatch(
+  patch: Partial<Omit<Transaction, 'id' | 'ownerId'>>
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (key === 'transferPairId' && !value) {
+      out.transferPairId = deleteField();
+    } else if (value !== undefined) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
 export async function updateTransaction(
   txId: string,
   patch: Partial<Omit<Transaction, 'id' | 'ownerId'>>,
@@ -104,7 +120,7 @@ export async function updateTransaction(
 ): Promise<void> {
   try {
     const payload: Record<string, unknown> = {
-      ...patch,
+      ...serializeTxPatch(patch),
       updatedAt: new Date().toISOString(),
     };
     if (!options.preserveUserModified && patch.userModified === undefined) {
@@ -129,7 +145,7 @@ export async function restoreTransactionSnapshots(
       const batch = writeBatch(db);
       for (const item of snapshots.slice(i, i + 400)) {
         batch.update(doc(db, 'transactions', item.id), {
-          ...item.patch,
+          ...serializeTxPatch(item.patch),
           updatedAt: nowIso,
         });
       }
@@ -137,6 +153,111 @@ export async function restoreTransactionSnapshots(
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, 'transactions');
+  }
+}
+
+export async function pairTransactionsAsTransfers(
+  pairs: Array<{ outflow: Transaction; inflow: Transaction; categoryId: string }>
+): Promise<Array<{ id: string; patch: Partial<Omit<Transaction, 'id' | 'ownerId'>> }>> {
+  if (pairs.length === 0) return [];
+  const nowIso = new Date().toISOString();
+  const beforeSnapshots: Array<{
+    id: string;
+    patch: Partial<Omit<Transaction, 'id' | 'ownerId'>>;
+  }> = [];
+  const pendingUpdates: Array<{ id: string; data: Record<string, unknown> }> = [];
+
+  for (const pair of pairs) {
+    const pairId =
+      pair.outflow.transferPairId && pair.outflow.transferPairId === pair.inflow.transferPairId
+        ? pair.outflow.transferPairId
+        : generateTransferPairId(pair.outflow.id, pair.inflow.id);
+
+    for (const tx of [pair.outflow, pair.inflow]) {
+      beforeSnapshots.push({
+        id: tx.id,
+        patch: {
+          type: tx.type,
+          categoryId: tx.categoryId,
+          reviewed: tx.reviewed,
+          userModified: tx.userModified,
+          transferPairId: tx.transferPairId,
+        },
+      });
+      pendingUpdates.push({
+        id: tx.id,
+        data: {
+          type: 'transfer',
+          categoryId: pair.categoryId,
+          transferPairId: pairId,
+          reviewed: true,
+          userModified: true,
+          updatedAt: nowIso,
+        },
+      });
+    }
+  }
+
+  try {
+    for (let i = 0; i < pendingUpdates.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const upd of pendingUpdates.slice(i, i + 400)) {
+        batch.update(doc(db, 'transactions', upd.id), upd.data);
+      }
+      await batch.commit();
+    }
+    return beforeSnapshots;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, 'transactions');
+    return [];
+  }
+}
+
+export async function unpairTransferPair(
+  outflow: Transaction,
+  inflow: Transaction
+): Promise<Array<{ id: string; patch: Partial<Omit<Transaction, 'id' | 'ownerId'>> }>> {
+  const nowIso = new Date().toISOString();
+  const beforeSnapshots: Array<{
+    id: string;
+    patch: Partial<Omit<Transaction, 'id' | 'ownerId'>>;
+  }> = [outflow, inflow].map((tx) => ({
+    id: tx.id,
+    patch: {
+      type: tx.type,
+      categoryId: tx.categoryId,
+      amountCents: tx.amountCents,
+      reviewed: tx.reviewed,
+      userModified: tx.userModified,
+      transferPairId: tx.transferPairId,
+    },
+  }));
+
+  const isTransferCat = (slug: string) => ['cc_payment', 'inv_transfer'].includes(slug);
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'transactions', outflow.id), {
+      type: 'expense',
+      categoryId: isTransferCat(outflow.categoryId) ? 'uncategorized' : outflow.categoryId,
+      amountCents: -Math.abs(outflow.amountCents),
+      transferPairId: deleteField(),
+      userModified: true,
+      updatedAt: nowIso,
+    });
+    batch.update(doc(db, 'transactions', inflow.id), {
+      type: 'income',
+      categoryId: isTransferCat(inflow.categoryId) ? 'other_income' : inflow.categoryId,
+      amountCents: Math.abs(inflow.amountCents),
+      transferPairId: deleteField(),
+      userModified: true,
+      updatedAt: nowIso,
+    });
+    await batch.commit();
+    return beforeSnapshots;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, 'transactions');
+    return [];
   }
 }
 
