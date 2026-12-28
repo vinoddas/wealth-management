@@ -108,6 +108,7 @@ export interface PlaidConnectionSummary {
   institutionName: string;
   status: 'healthy' | 'needs_reauth';
   lastSyncedAt: string;
+  historyDaysRequested?: number;
 }
 
 export interface PlaidStatusResponse {

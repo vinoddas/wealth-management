@@ -322,11 +322,15 @@ async function syncPlaidConnection(ownerId, connectionDoc, options = {}) {
   return promise;
 }
 
-async function runPlaidConnectionSync(ownerId, connectionDoc, { forceRefresh = false } = {}) {
+async function runPlaidConnectionSync(
+  ownerId,
+  connectionDoc,
+  { forceRefresh = false, replaceConnectionId = '' } = {}
+) {
   // Re-read connection doc inside lock so we always use the latest syncCursor
   const freshConnDoc = await connectionDoc.ref.get();
   if (!freshConnDoc.exists) {
-    return { addedCount: 0, modifiedCount: 0, removedCount: 0, accountsSynced: 0 };
+    return { addedCount: 0, modifiedCount: 0, removedCount: 0, migratedAccountsCount: 0, accountsSynced: 0 };
   }
   const plaidCtx = await getPlaidClientForWorkspace(ownerId);
   if (!plaidCtx) {
@@ -427,7 +431,7 @@ async function runPlaidConnectionSync(ownerId, connectionDoc, { forceRefresh = f
   }
   const latestAccounts = Array.from(accountsByExternalId.values());
 
-  // 3. Upsert Accounts
+  // 3. Upsert Accounts (reusing existing account docs when upgrading a legacy 90-day connection)
   const accountIdMap = new Map(); // plaid account_id -> Firestore account doc ID
   const existingAccSnap = await adminDb
     .collection('accounts')
@@ -440,12 +444,64 @@ async function runPlaidConnectionSync(ownerId, connectionDoc, { forceRefresh = f
     if (ext) existingByExternal.set(ext, d);
   });
 
+  let legacyAccountDocs = [];
+  if (replaceConnectionId && replaceConnectionId !== connectionDoc.id) {
+    const legacySnap = await adminDb
+      .collection('accounts')
+      .where('ownerId', '==', ownerId)
+      .where('connectionId', '==', replaceConnectionId)
+      .get();
+    legacyAccountDocs = legacySnap.docs;
+  }
+  const claimedLegacyAccountIds = new Set();
+  const normAccountText = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  let migratedAccountsCount = 0;
+
   const accBatch = adminDb.batch();
   for (const acc of latestAccounts) {
     const mapped = mapPlaidAccountGroup(acc.type, acc.subtype);
     const balDollars = Number(acc.balances?.current ?? acc.balances?.available ?? 0);
     const balanceCents = Math.round(Math.abs(balDollars) * 100);
-    const existingDoc = existingByExternal.get(acc.account_id);
+    let existingDoc = existingByExternal.get(acc.account_id);
+
+    if (!existingDoc && legacyAccountDocs.length > 0) {
+      const unclaimed = legacyAccountDocs.filter((d) => !claimedLegacyAccountIds.has(d.id));
+      const accMask = String(acc.mask || '').trim();
+      const accNormName = normAccountText(acc.name || acc.official_name);
+      const validMask = accMask && accMask !== '----';
+
+      let match =
+        (validMask &&
+          unclaimed.find(
+            (d) => String(d.data().mask || '').trim() === accMask && d.data().group === mapped.group
+          )) ||
+        (validMask && unclaimed.find((d) => String(d.data().mask || '').trim() === accMask)) ||
+        (accNormName &&
+          unclaimed.find((d) => {
+            const legNorm = normAccountText(d.data().name);
+            return (
+              d.data().group === mapped.group &&
+              legNorm &&
+              (legNorm === accNormName ||
+                legNorm.includes(accNormName) ||
+                accNormName.includes(legNorm))
+            );
+          })) ||
+        null;
+
+      if (!match) {
+        const sameGroup = unclaimed.filter((d) => d.data().group === mapped.group);
+        if (sameGroup.length === 1) {
+          match = sameGroup[0];
+        }
+      }
+      if (match) {
+        existingDoc = match;
+        claimedLegacyAccountIds.add(match.id);
+        migratedAccountsCount++;
+      }
+    }
+
     const docRef = existingDoc
       ? existingDoc.ref
       : adminDb.collection('accounts').doc(`plaid_${acc.account_id}`);
@@ -474,16 +530,29 @@ async function runPlaidConnectionSync(ownerId, connectionDoc, { forceRefresh = f
   }
   await accBatch.commit();
 
-  // 4. Upsert Transactions (preserving userModified edits & migrating pending -> posted)
+  // 4. Upsert Transactions (preserving userModified edits, migrating pending -> posted, & deduping re-link overlap)
   const existingTxSnap = await adminDb
     .collection('transactions')
     .where('ownerId', '==', ownerId)
     .get();
   const txByExternal = new Map();
+  const txByOverlapKey = new Map();
+  const dedupOverlapEnabled =
+    Boolean(replaceConnectionId) ||
+    (typeof conn.dedupOverlapUntil === 'string' && conn.dedupOverlapUntil > nowIso);
+
   existingTxSnap.docs.forEach((d) => {
-    const ext = d.data().externalId;
+    const data = d.data();
+    const ext = data.externalId;
     if (ext) txByExternal.set(ext, d);
+    if (dedupOverlapEnabled && !data.isSplit) {
+      const oKey = `${data.accountId}|${data.date}|${data.amountCents}`;
+      const list = txByOverlapKey.get(oKey) || [];
+      list.push(d);
+      txByOverlapKey.set(oKey, list);
+    }
   });
+  const claimedOverlapDocIds = new Set();
 
   let addedCount = 0;
   let modifiedCount = 0;
@@ -491,12 +560,12 @@ async function runPlaidConnectionSync(ownerId, connectionDoc, { forceRefresh = f
   const alreadyDeletedIds = new Set();
 
   for (const tx of [...added, ...modified]) {
-    const existing = txByExternal.get(tx.transaction_id);
+    let existing = txByExternal.get(tx.transaction_id);
     const pendingMatch = tx.pending_transaction_id
       ? txByExternal.get(tx.pending_transaction_id)
       : null;
 
-    // Plaid convention: positive = outflow, negative = inflow -> normalize to Meridian convention (negative = outflow, positive = inflow)
+    // Plaid convention: positive = outflow, negative = inflow -> normalize to Sampat convention (negative = outflow, positive = inflow)
     const normalizedCents = -Math.round(Number(tx.amount || 0) * 100);
     const dateStr = tx.date || tx.authorized_date || nowIso.slice(0, 10);
     const monthKey = dateStr.slice(0, 7);
@@ -504,12 +573,39 @@ async function runPlaidConnectionSync(ownerId, connectionDoc, { forceRefresh = f
     const defaultMerchant = (tx.merchant_name || tx.name || 'Merchant').slice(0, 160);
     const accountDocId = accountIdMap.get(tx.account_id) || `plaid_${tx.account_id}`;
 
-    // Determine category/type: preserve user edits first, then pending edits, then rules, then Plaid PFC
-    const inherited = existing?.data()?.userModified
-      ? existing.data()
-      : pendingMatch?.data()?.userModified
-        ? pendingMatch.data()
-        : null;
+    // When upgrading a legacy connection to 24-month history, match overlapping transactions in place
+    // so new Plaid transaction_ids do not duplicate the last 90 days or wipe manual categories/notes
+    let overlapMatched = false;
+    if (!existing && !pendingMatch && dedupOverlapEnabled) {
+      const oKey = `${accountDocId}|${dateStr}|${normalizedCents}`;
+      const bucket = (txByOverlapKey.get(oKey) || []).filter(
+        (d) => !claimedOverlapDocIds.has(d.id) && !alreadyDeletedIds.has(d.id)
+      );
+      if (bucket.length > 0) {
+        const normRaw = normAccountText(rawName);
+        const normMerch = normAccountText(defaultMerchant);
+        const bestMatch =
+          bucket.find((d) => {
+            const dRaw = normAccountText(d.data().rawName);
+            const dMerch = normAccountText(d.data().merchant);
+            return (
+              (normRaw && dRaw && (dRaw === normRaw || dRaw.includes(normRaw) || normRaw.includes(dRaw))) ||
+              (normMerch && dMerch && (dMerch === normMerch || dMerch.includes(normMerch) || normMerch.includes(dMerch)))
+            );
+          }) || bucket[0];
+        existing = bestMatch;
+        claimedOverlapDocIds.add(bestMatch.id);
+        overlapMatched = true;
+      }
+    }
+
+    // Determine category/type: preserve user edits (or any overlap-migrated categorization) first
+    const inherited =
+      existing?.data()?.userModified || overlapMatched
+        ? existing.data()
+        : pendingMatch?.data()?.userModified
+          ? pendingMatch.data()
+          : null;
 
     let categoryId;
     let type;
@@ -523,7 +619,7 @@ async function runPlaidConnectionSync(ownerId, connectionDoc, { forceRefresh = f
       type = inherited.type;
       merchant = inherited.merchant;
       reviewed = Boolean(inherited.reviewed);
-      userModified = true;
+      userModified = Boolean(inherited.userModified);
       notes = inherited.notes || '';
     } else {
       const matchedRule = findBestServerRule(rules, {
@@ -611,7 +707,14 @@ async function runPlaidConnectionSync(ownerId, connectionDoc, { forceRefresh = f
   // 6. Record today's Net Worth snapshot
   await recordDailySnapshot(ownerId);
 
-  return { addedCount, modifiedCount, removedCount, pairedCount, accountsSynced: latestAccounts.length };
+  return {
+    addedCount,
+    modifiedCount,
+    removedCount,
+    pairedCount,
+    migratedAccountsCount,
+    accountsSynced: latestAccounts.length,
+  };
 }
 
 const SERVER_TRANSFER_KEYWORDS = [
@@ -1625,6 +1728,7 @@ app.get('/api/plaid/status', requireAuth, async (req, res) => {
         institutionName: data.institutionName,
         status: data.status,
         lastSyncedAt: data.lastSyncedAt,
+        historyDaysRequested: Number(data.historyDaysRequested || 90),
       };
     });
     res.json({
@@ -1724,7 +1828,7 @@ app.post('/api/plaid/link-token', requireAuth, requireOwner, async (req, res) =>
 
 // Exchange Plaid public_token -> encrypted access_token + initial sync (Owner-only)
 app.post('/api/plaid/exchange', requireAuth, requireOwner, async (req, res) => {
-  const { public_token, institution_name } = req.body || {};
+  const { public_token, institution_name, replace_connection_id } = req.body || {};
   if (!public_token) {
     return res.status(400).json({ error: 'public_token is required.' });
   }
@@ -1734,25 +1838,73 @@ app.post('/api/plaid/exchange', requireAuth, requireOwner, async (req, res) => {
       return res.status(400).json({ error: 'Plaid API keys are not configured for this workspace.' });
     }
     const { plaid } = plaidCtx;
+
+    // Validate optional replace_connection_id ownership before exchanging
+    let legacyConnDoc = null;
+    if (replace_connection_id && typeof replace_connection_id === 'string') {
+      const candidateDoc = await adminDb
+        .collection('plaidConnections')
+        .doc(replace_connection_id)
+        .get();
+      if (candidateDoc.exists && candidateDoc.data().ownerId === req.workspaceOwnerId) {
+        legacyConnDoc = candidateDoc;
+      }
+    }
+
     const exchangeResp = await plaid.itemPublicTokenExchange({ public_token });
     const { access_token, item_id } = exchangeResp.data;
     const nowIso = new Date().toISOString();
+    const dedupOverlapUntil = legacyConnDoc
+      ? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
+      : '';
 
     const connRef = adminDb.collection('plaidConnections').doc(`item_${item_id}`);
     await connRef.set({
       ownerId: req.workspaceOwnerId,
       itemId: item_id,
-      institutionName: String(institution_name || 'Connected Institution').slice(0, 120),
+      institutionName: String(
+        institution_name || legacyConnDoc?.data()?.institutionName || 'Connected Institution'
+      ).slice(0, 120),
       encryptedAccessToken: encryptSecret(access_token),
       syncCursor: '',
       status: 'healthy',
+      historyDaysRequested: 730,
+      ...(dedupOverlapUntil ? { dedupOverlapUntil } : {}),
       lastSyncedAt: nowIso,
       createdAt: nowIso,
     });
 
     const freshDoc = await connRef.get();
-    const summary = await syncPlaidConnection(req.workspaceOwnerId, freshDoc);
-    res.json({ ok: true, connectionId: connRef.id, ...summary });
+    const summary = await syncPlaidConnection(req.workspaceOwnerId, freshDoc, {
+      replaceConnectionId: legacyConnDoc ? legacyConnDoc.id : '',
+    });
+
+    // Retire old 90-day Plaid Item once its accounts migrated (or if no accounts remain on it)
+    let replacedOldConnection = false;
+    if (legacyConnDoc && legacyConnDoc.id !== connRef.id) {
+      const remainingOnOldSnap = await adminDb
+        .collection('accounts')
+        .where('ownerId', '==', req.workspaceOwnerId)
+        .where('connectionId', '==', legacyConnDoc.id)
+        .limit(1)
+        .get();
+      if (summary.migratedAccountsCount > 0 || remainingOnOldSnap.empty) {
+        try {
+          await plaid.itemRemove({
+            access_token: decryptSecret(legacyConnDoc.data().encryptedAccessToken),
+          });
+        } catch (remErr) {
+          console.warn(
+            'Legacy Plaid itemRemove warning:',
+            remErr.response?.data?.error_code || remErr.message
+          );
+        }
+        await legacyConnDoc.ref.delete();
+        replacedOldConnection = true;
+      }
+    }
+
+    res.json({ ok: true, connectionId: connRef.id, replacedOldConnection, ...summary });
   } catch (err) {
     console.error('Plaid exchange error:', err.response?.data || err.message);
     res.status(500).json({ error: 'Failed to exchange Plaid token.' });

@@ -188,6 +188,14 @@ export function App() {
   const [liveRules, setLiveRules] = useState<CategorizationRule[]>([]);
   const [liveSnapshots, setLiveSnapshots] = useState<NetWorthSnapshot[]>([]);
   const [plaidStatus, setPlaidStatus] = useState<PlaidStatusResponse | null>(null);
+  const [upgradingConnectionId, setUpgradingConnectionId] = useState<string | null>(null);
+  const [dismissed24MoBanner, setDismissed24MoBanner] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('sampat_dismiss_24mo_banner') === 'true';
+    } catch {
+      return false;
+    }
+  });
 
   const [rulesModal, setRulesModal] = useState<{ open: boolean; draft: RuleDraft | null }>({
     open: false,
@@ -746,6 +754,27 @@ export function App() {
       },
     });
     flashStatus(`Marked "${tx.merchant}" reviewed.`, { showUndo: true });
+    const dir = tx.amountCents < 0 ? 'outflow' : tx.amountCents > 0 ? 'inflow' : 'any';
+    const normMerchant = tx.merchant.trim().toUpperCase();
+    const alreadyHasStrictRule = liveRules.some(
+      (r) =>
+        r.pattern.trim().toUpperCase() === normMerchant &&
+        (r.matchType || 'contains') === 'exact' &&
+        (r.accountId || '') === tx.accountId &&
+        (r.direction || 'any') === dir &&
+        r.setCategoryId === tx.categoryId &&
+        r.setType === tx.type
+    );
+    if (!alreadyHasStrictRule && normMerchant && tx.categoryId !== 'uncategorized') {
+      setRulePrompt({
+        merchant: tx.merchant,
+        accountId: tx.accountId,
+        amountCents: tx.amountCents,
+        categoryId: tx.categoryId,
+        categoryName: categoryMap.get(tx.categoryId)?.name || tx.categoryId,
+        type: tx.type,
+      });
+    }
   }
 
   async function handleDeleteTx(txId: string) {
@@ -897,30 +926,20 @@ export function App() {
 
   async function handleCreateRuleFromPrompt() {
     if (!rulePrompt) return;
+    const direction =
+      rulePrompt.amountCents < 0 ? 'outflow' : rulePrompt.amountCents > 0 ? 'inflow' : 'any';
     await handleSaveRule(
       {
         pattern: rulePrompt.merchant,
         matchType: 'exact',
+        accountId: rulePrompt.accountId,
+        direction,
         setCategoryId: rulePrompt.categoryId,
         setType: rulePrompt.type,
       },
       { applyToExisting: true }
     );
     setRulePrompt(null);
-  }
-
-  function handleCustomizeRuleFromPrompt() {
-    if (!rulePrompt) return;
-    const draft: RuleDraft = {
-      pattern: rulePrompt.merchant,
-      matchType: 'exact',
-      accountId: rulePrompt.accountId,
-      direction: rulePrompt.amountCents < 0 ? 'outflow' : rulePrompt.amountCents > 0 ? 'inflow' : 'any',
-      setCategoryId: rulePrompt.categoryId,
-      setType: rulePrompt.type,
-    };
-    setRulePrompt(null);
-    setRulesModal({ open: true, draft });
   }
 
   async function handleSync(connectionId?: string) {
@@ -1045,11 +1064,16 @@ export function App() {
     }
   }
 
-  async function handleConnectPlaid(connectionId?: string, mode: 'all' | 'investments' = 'all') {
+  async function handleConnectPlaid(
+    connectionId?: string,
+    mode: 'all' | 'investments' = 'all',
+    replaceConnectionId?: string
+  ) {
     if (!isOwner || !workspaceOwnerId) {
       flashStatus('Only the workspace owner can connect or manage bank links.');
       return;
     }
+    if (replaceConnectionId) setUpgradingConnectionId(replaceConnectionId);
     const headers = await getAuthHeaders();
     const resp = await fetch('/api/plaid/link-token', {
       method: 'POST',
@@ -1057,6 +1081,7 @@ export function App() {
       body: JSON.stringify({ connectionId, mode }),
     });
     if (!resp.ok) {
+      setUpgradingConnectionId(null);
       const errData = await resp.json().catch(() => ({}));
       if (errData.setupRequired) {
         setActiveTab('settings');
@@ -1072,44 +1097,58 @@ export function App() {
     const { link_token } = await resp.json();
     await loadPlaidLinkScript();
     if (!window.Plaid) {
+      setUpgradingConnectionId(null);
       flashStatus('Plaid Link script could not be loaded.');
       return;
     }
     const isUpdateMode = Boolean(connectionId);
     const handler = window.Plaid.create({
       token: link_token,
+      onExit: () => {
+        setUpgradingConnectionId(null);
+      },
       onSuccess: async (public_token, metadata) => {
-        if (isUpdateMode) {
-          const syncResp = await fetch('/api/plaid/sync', {
+        try {
+          if (isUpdateMode) {
+            const syncResp = await fetch('/api/plaid/sync', {
+              method: 'POST',
+              headers: await getAuthHeaders(),
+              body: JSON.stringify({ connectionId }),
+            });
+            await refreshPlaidStatus();
+            if (syncResp.ok) {
+              flashStatus(
+                `Updated ${metadata?.institution?.name || 'connection'} and synced accounts.`
+              );
+            } else {
+              flashStatus('Permissions updated, but sync failed—click Sync & Snapshot to retry.');
+            }
+            return;
+          }
+
+          const exch = await fetch('/api/plaid/exchange', {
             method: 'POST',
             headers: await getAuthHeaders(),
-            body: JSON.stringify({ connectionId }),
+            body: JSON.stringify({
+              public_token,
+              institution_name: metadata?.institution?.name || 'Connected Institution',
+              ...(replaceConnectionId ? { replace_connection_id: replaceConnectionId } : {}),
+            }),
           });
-          await refreshPlaidStatus();
-          if (syncResp.ok) {
+          if (exch.ok) {
+            await ensureDefaultCategories(workspaceOwnerId, liveCategories);
+            await refreshPlaidStatus();
+            const instLabel = metadata?.institution?.name || 'institution';
             flashStatus(
-              `Updated ${metadata?.institution?.name || 'connection'} and synced accounts.`
+              replaceConnectionId
+                ? `Upgraded ${instLabel} to 24-month history (existing edits preserved). Older transactions may finish syncing over the next 1–2 minutes.`
+                : `Connected ${instLabel} and synced accounts.`
             );
           } else {
-            flashStatus('Permissions updated, but sync failed—click Sync & Snapshot to retry.');
+            flashStatus('Connected institution, but token exchange failed.');
           }
-          return;
-        }
-
-        const exch = await fetch('/api/plaid/exchange', {
-          method: 'POST',
-          headers: await getAuthHeaders(),
-          body: JSON.stringify({
-            public_token,
-            institution_name: metadata?.institution?.name || 'Connected Institution',
-          }),
-        });
-        if (exch.ok) {
-          await ensureDefaultCategories(workspaceOwnerId, liveCategories);
-          await refreshPlaidStatus();
-          flashStatus(`Connected ${metadata?.institution?.name || 'institution'} and synced accounts.`);
-        } else {
-          flashStatus('Connected institution, but token exchange failed.');
+        } finally {
+          setUpgradingConnectionId(null);
         }
       },
     });
@@ -1810,6 +1849,87 @@ export function App() {
           </div>
         )}
 
+        {/* One-Time 24-Month Transaction History Upgrade Banner (Owner-only) */}
+        {isOwner &&
+          !dismissed24MoBanner &&
+          (() => {
+            const legacyConns = (plaidStatus?.connections || []).filter((conn) => {
+              if ((conn.historyDaysRequested || 90) >= 730) return false;
+              return liveAccounts.some((a) => a.connectionId === conn.id);
+            });
+            if (legacyConns.length === 0) return null;
+            return (
+              <div className="surface-card border border-[var(--primary)]/45 rounded-2xl p-4 space-y-3 text-xs">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="space-y-1 min-w-0 flex-1">
+                    <div className="flex items-center gap-2 font-semibold text-sm text-fg">
+                      <RefreshCw className="w-4 h-4 text-[var(--primary)] shrink-0" />
+                      Upgrade to 24-Month Transaction History
+                    </div>
+                    <p className="text-muted">
+                      Your existing bank links were created with Plaid&apos;s 90-day default.
+                      Re-link once <strong>per bank</strong> (not per account) to pull up to{' '}
+                      <strong>24 months</strong> of history — existing accounts, categories, and
+                      edits are preserved automatically.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDismissed24MoBanner(true);
+                      try {
+                        localStorage.setItem('sampat_dismiss_24mo_banner', 'true');
+                      } catch {
+                        // Ignore storage errors
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded-lg text-muted hover:text-fg border border-theme surface-bg cursor-pointer shrink-0"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {legacyConns.map((conn) => {
+                    const connAccounts = liveAccounts.filter((a) => a.connectionId === conn.id);
+                    const allInvestments =
+                      connAccounts.length > 0 &&
+                      connAccounts.every((a) => a.group === 'Investments');
+                    const isBusy = upgradingConnectionId === conn.id;
+                    return (
+                      <div
+                        key={conn.id}
+                        className="inline-flex items-center gap-2.5 pl-3 pr-1.5 py-1.5 rounded-xl border border-theme surface-bg"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-semibold text-fg">{conn.institutionName}</span>
+                          <span className="text-muted ml-1.5">
+                            ({connAccounts.length}{' '}
+                            {connAccounts.length === 1 ? 'account' : 'accounts'})
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={Boolean(upgradingConnectionId)}
+                          onClick={() =>
+                            handleConnectPlaid(
+                              undefined,
+                              allInvestments ? 'investments' : 'all',
+                              conn.id
+                            )
+                          }
+                          className="px-2.5 py-1 rounded-lg font-medium bg-[var(--primary)] text-[var(--primary-fg)] hover:opacity-90 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                        >
+                          {isBusy ? 'Re-linking...' : 'Re-link'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
+
         {activeTab === 'overview' && (
           <OverviewView
             accounts={liveAccounts}
@@ -2055,36 +2175,46 @@ export function App() {
 
       {/* Auto-Categorization Rule Toast */}
       {rulePrompt && (() => {
-        const exactCount = liveTransactions.filter((t) =>
-          matchesRule({ pattern: rulePrompt.merchant, matchType: 'exact' }, t)
+        const direction =
+          rulePrompt.amountCents < 0 ? 'outflow' : rulePrompt.amountCents > 0 ? 'inflow' : 'any';
+        const strictCount = liveTransactions.filter((t) =>
+          matchesRule(
+            {
+              pattern: rulePrompt.merchant,
+              matchType: 'exact',
+              accountId: rulePrompt.accountId,
+              direction,
+            },
+            t
+          )
         ).length;
         return (
-          <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-2xl">
-            <div className="surface-card border border-[var(--primary)] shadow-2xl rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div className="min-w-0 flex-1">
-                Updated <strong>{rulePrompt.merchant}</strong> →{' '}
-                <span className="font-semibold">{rulePrompt.categoryName}</span> ({rulePrompt.type}).
-                Create an exact-match rule or tighten by account &amp; amount?
+          <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-3xl">
+            <div className="surface-card border border-[var(--primary)] shadow-2xl rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs overflow-hidden">
+              <div className="min-w-0 flex-1 flex items-center gap-1.5 overflow-hidden">
+                <span className="text-muted shrink-0">Rule:</span>
+                <strong
+                  title={rulePrompt.merchant}
+                  className="truncate max-w-[220px] sm:max-w-[300px] text-fg"
+                >
+                  {rulePrompt.merchant}
+                </strong>
+                <span className="text-muted shrink-0">→</span>
+                <span className="font-semibold truncate text-fg">{rulePrompt.categoryName}</span>
               </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
                 <button
                   onClick={handleCreateRuleFromPrompt}
-                  className="px-3 py-1.5 rounded-lg font-medium bg-[var(--primary)] text-[var(--primary-fg)] hover:opacity-90 cursor-pointer"
+                  className="px-3 py-1.5 rounded-lg font-medium bg-[var(--primary)] text-[var(--primary-fg)] hover:opacity-90 cursor-pointer whitespace-nowrap"
                 >
-                  Apply to exact &ldquo;{rulePrompt.merchant}&rdquo; ({exactCount})
-                </button>
-                <button
-                  onClick={handleCustomizeRuleFromPrompt}
-                  className="px-3 py-1.5 rounded-lg font-medium border border-theme surface-bg hover:border-[var(--primary)] cursor-pointer"
-                >
-                  Customize Rule...
+                  Create Rule ({strictCount})
                 </button>
                 {undoStack.canUndo && (
                   <button
                     disabled={undoStack.busy}
                     onClick={() => undoStack.undo()}
                     title="Undo this change (Ctrl+Z)"
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-theme surface-bg hover:border-[var(--primary)] cursor-pointer disabled:opacity-50"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-theme surface-bg hover:border-[var(--primary)] cursor-pointer disabled:opacity-50 whitespace-nowrap"
                   >
                     <Undo2 className="w-3.5 h-3.5" />
                     Undo
@@ -2092,7 +2222,7 @@ export function App() {
                 )}
                 <button
                   onClick={() => setRulePrompt(null)}
-                  className="px-2 py-1 text-muted hover:text-fg cursor-pointer"
+                  className="px-2 py-1 text-muted hover:text-fg cursor-pointer whitespace-nowrap"
                 >
                   Dismiss
                 </button>
