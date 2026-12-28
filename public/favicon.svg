@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="meridianBg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b82f6" />
+      <stop offset="100%" stop-color="#1d4ed8" />
+    </linearGradient>
+    <linearGradient id="meridianHighlight" x1="0" y1="0" x2="0" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22" />
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#meridianBg)" />
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#meridianHighlight)" />
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" stroke="#ffffff" stroke-opacity="0.16" stroke-width="1.5" />
+  <!-- Geometric M with subtle rising wealth crest -->
+  <path
+    d="M16 46V21.5L32 36.5L48 18.5V46"
+    stroke="#ffffff"
+    stroke-width="6.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Emerald upward accent dot on the right peak -->
+  <circle cx="48" cy="18.5" r="4.5" fill="#10b981" stroke="#ffffff" stroke-width="2" />
+</svg>
