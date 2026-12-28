@@ -3,6 +3,7 @@ import {
   Check,
   Copy,
   KeyRound,
+  RotateCcw,
   Shield,
   Trash2,
   UserPlus,
@@ -43,7 +44,15 @@ export const AdminApprovedUsersCard: React.FC<AdminApprovedUsersCardProps> = ({
     loadApproved();
   }, [loadApproved]);
 
-  async function saveEmails(nextEmails: string[], successMsg: string) {
+  async function patchAdminSettings(
+    body: {
+      allowSelfSignup?: boolean;
+      addEmail?: string;
+      revokeEmail?: string;
+      restoreEmail?: string;
+    },
+    successMsg: string
+  ) {
     setSaving(true);
     setError(null);
     try {
@@ -51,22 +60,33 @@ export const AdminApprovedUsersCard: React.FC<AdminApprovedUsersCardProps> = ({
       const resp = await fetch('/api/admin/approved-users', {
         method: 'PUT',
         headers,
-        body: JSON.stringify({ emails: nextEmails }),
+        body: JSON.stringify(body),
       });
       const resData = await resp.json();
       if (!resp.ok) {
-        setError(resData.error || 'Could not update approved users.');
+        setError(resData.error || 'Could not update workspace access settings.');
         return false;
       }
       setData(resData);
       onStatusMessage?.(successMsg);
       return true;
     } catch {
-      setError('Network error while updating approved users.');
+      setError('Network error while updating workspace access settings.');
       return false;
     } finally {
       setSaving(false);
     }
+  }
+
+  async function handleToggleSelfSignup() {
+    if (!data) return;
+    const nextVal = !data.allowSelfSignup;
+    await patchAdminSettings(
+      { allowSelfSignup: nextVal },
+      nextVal
+        ? 'Open Sign-Up enabled — new Google users can create their own isolated BYOK workspace.'
+        : 'Invite-Only mode enabled — only pre-approved emails below can create new workspaces.'
+    );
   }
 
   async function handleAdd(e: React.FormEvent) {
@@ -77,14 +97,14 @@ export const AdminApprovedUsersCard: React.FC<AdminApprovedUsersCardProps> = ({
       setError('Enter a valid Google email address.');
       return;
     }
-    if (data.users.some((u) => u.email === cleaned)) {
-      setError('That email is already approved.');
+    const existing = data.users.find((u) => u.email === cleaned);
+    if (existing && existing.status !== 'revoked') {
+      setError('That email already has an active or invited workspace.');
       return;
     }
-    const existingNonAdmin = data.users.filter((u) => !u.isAdmin).map((u) => u.email);
-    const ok = await saveEmails(
-      [...existingNonAdmin, cleaned],
-      `Approved ${cleaned} for their own independent Sampat workspace.`
+    const ok = await patchAdminSettings(
+      { addEmail: cleaned },
+      `Pre-approved ${cleaned} for their own independent Sampat workspace.`
     );
     if (ok) {
       setNewEmail('');
@@ -92,11 +112,17 @@ export const AdminApprovedUsersCard: React.FC<AdminApprovedUsersCardProps> = ({
   }
 
   async function handleRevoke(email: string) {
-    if (!data) return;
-    const remaining = data.users
-      .filter((u) => !u.isAdmin && u.email !== email)
-      .map((u) => u.email);
-    await saveEmails(remaining, `Revoked independent workspace access for ${email}.`);
+    await patchAdminSettings(
+      { revokeEmail: email },
+      `Revoked independent workspace access for ${email}.`
+    );
+  }
+
+  async function handleRestore(email: string) {
+    await patchAdminSettings(
+      { restoreEmail: email },
+      `Restored workspace access for ${email}.`
+    );
   }
 
   function handleCopyLink() {
@@ -106,7 +132,9 @@ export const AdminApprovedUsersCard: React.FC<AdminApprovedUsersCardProps> = ({
     setTimeout(() => setCopiedUrl(false), 2000);
   }
 
-  const friendCount = data ? data.users.filter((u) => !u.isAdmin).length : 0;
+  const activeNonAdminCount = data
+    ? data.users.filter((u) => !u.isAdmin && u.status === 'active').length
+    : 0;
 
   return (
     <section
@@ -121,15 +149,15 @@ export const AdminApprovedUsersCard: React.FC<AdminApprovedUsersCardProps> = ({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-base font-semibold leading-tight">
-                Approved Users (Independent Workspaces)
+                Workspaces &amp; Sign-Up Access
               </h2>
               <span className="px-2 py-0.5 rounded-full soft-primary text-[11px] font-semibold">
                 Admin Only
               </span>
             </div>
             <p className="text-xs text-muted mt-0.5">
-              Invite friends to use Sampat with their own private workspace and their own Plaid API
-              keys (never your data or your 10-bank quota)
+              Control who can create their own private Sampat workspace with their own Plaid keys
+              (never your data or your 10-bank quota)
             </p>
           </div>
         </div>
@@ -154,19 +182,64 @@ export const AdminApprovedUsersCard: React.FC<AdminApprovedUsersCardProps> = ({
       </div>
 
       <div className="p-5 space-y-4 text-xs">
+        {/* Open Sign-Up vs Invite-Only Switch */}
+        {data && (
+          <div className="surface-bg border border-theme rounded-xl p-4 space-y-2.5">
+            <div className="flex items-start justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-sm text-fg">
+                    Allow Self-Service Workspace Creation
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                      data.allowSelfSignup ? 'soft-success' : 'soft-warning'
+                    }`}
+                  >
+                    {data.allowSelfSignup ? 'Open Sign-Up' : 'Invite-Only'}
+                  </span>
+                </div>
+                <p className="text-muted leading-relaxed">
+                  {data.allowSelfSignup
+                    ? 'Anyone who signs in with Google can click "Create Workspace" to start their own isolated BYOK workspace. Turn this off anytime to restrict new sign-ups to pre-approved emails below.'
+                    : 'Only emails pre-approved below can create a new workspace. Existing active workspaces stay active unless you revoke them.'}
+                </p>
+              </div>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={data.allowSelfSignup}
+                disabled={saving}
+                onClick={handleToggleSelfSignup}
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition cursor-pointer disabled:opacity-50 ${
+                  data.allowSelfSignup ? 'bg-[var(--success)]' : 'bg-[var(--border)]'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white transition ${
+                    data.allowSelfSignup ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Difference note */}
         <div className="p-3 rounded-xl surface-bg border border-theme text-muted leading-relaxed">
-          <strong className="text-fg">Independent Users vs. Shared Household:</strong> People added
-          here get a <strong className="text-fg">brand-new empty workspace</strong> completely
-          isolated from yours and must enter their own Plaid keys to link banks. To share{' '}
-          <em>your</em> accounts with family, use <strong>Household &amp; Shared Access</strong>{' '}
-          below instead — shared household members never see Plaid API setup.
+          <strong className="text-fg">Independent Workspaces vs. Shared Household:</strong>{' '}
+          Independent users get a <strong className="text-fg">completely isolated workspace</strong>{' '}
+          and must plug in their own Plaid keys to link banks. To share <em>your</em> accounts with
+          family, invite them under <strong>Household &amp; Shared Access</strong> below — shared
+          household members go straight into your dashboard and never see workspace creation or
+          Plaid API setup.
         </div>
 
-        {/* Add Approved User Form */}
+        {/* Pre-Approve User Form */}
         <form onSubmit={handleAdd} className="space-y-2">
           <label htmlFor="approved-user-email" className="text-muted font-medium block">
-            Approve a Google Account for an Independent Workspace
+            Pre-Approve a Google Account (works in both Open &amp; Invite-Only modes)
           </label>
           <div className="flex flex-wrap sm:flex-nowrap gap-2">
             <input
@@ -184,7 +257,7 @@ export const AdminApprovedUsersCard: React.FC<AdminApprovedUsersCardProps> = ({
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg font-medium bg-[var(--primary)] text-[var(--primary-fg)] hover:opacity-90 disabled:opacity-50 cursor-pointer shrink-0"
             >
               <UserPlus className="w-3.5 h-3.5" />
-              {saving ? 'Saving...' : 'Approve User'}
+              {saving ? 'Saving...' : 'Pre-Approve'}
             </button>
           </div>
           {error && (
@@ -194,15 +267,16 @@ export const AdminApprovedUsersCard: React.FC<AdminApprovedUsersCardProps> = ({
           )}
         </form>
 
-        {/* Approved Users List */}
+        {/* Workspaces List */}
         {loading && !data ? (
-          <div className="py-6 text-center text-muted">Loading approved users...</div>
+          <div className="py-6 text-center text-muted">Loading workspaces...</div>
         ) : data ? (
           <div className="space-y-2">
             <div className="flex items-center justify-between text-muted font-medium">
-              <span>Approved Workspace Owners ({data.users.length})</span>
+              <span>Workspaces &amp; Approved Owners ({data.users.length})</span>
               <span>
-                {friendCount} independent {friendCount === 1 ? 'friend' : 'friends'}
+                {activeNonAdminCount} active independent{' '}
+                {activeNonAdminCount === 1 ? 'workspace' : 'workspaces'}
               </span>
             </div>
             <div className="divide-y divide-[var(--border)] border border-theme rounded-xl overflow-hidden surface-bg">
@@ -220,15 +294,27 @@ export const AdminApprovedUsersCard: React.FC<AdminApprovedUsersCardProps> = ({
                         </span>
                       ) : u.status === 'active' ? (
                         <span className="px-2 py-0.5 rounded-full soft-success text-[11px] font-semibold">
-                          Active Workspace
+                          {u.signupMethod === 'self_service'
+                            ? 'Active · Self-Created'
+                            : 'Active · Pre-Approved'}
+                        </span>
+                      ) : u.status === 'revoked' ? (
+                        <span className="px-2 py-0.5 rounded-full soft-error text-[11px] font-semibold">
+                          Revoked
                         </span>
                       ) : (
                         <span className="px-2 py-0.5 rounded-full soft-muted text-[11px] font-medium">
-                          Invited · Not signed in yet
+                          Pre-Approved · Not signed in yet
                         </span>
                       )}
                     </div>
                     <div className="text-muted flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px]">
+                      {u.workspaceName && u.workspaceName !== 'Personal Wealth' && (
+                        <>
+                          <span className="text-fg font-medium">{u.workspaceName}</span>
+                          <span>·</span>
+                        </>
+                      )}
                       <span className="inline-flex items-center gap-1">
                         <KeyRound className="w-3 h-3" />
                         {u.plaidSource === 'server_default'
@@ -258,18 +344,30 @@ export const AdminApprovedUsersCard: React.FC<AdminApprovedUsersCardProps> = ({
                     </div>
                   </div>
 
-                  {!u.isAdmin && (
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={() => handleRevoke(u.email)}
-                      title={`Revoke access for ${u.email}`}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-theme surface-card text-muted hover:text-[var(--error)] hover:border-[var(--error)] disabled:opacity-50 cursor-pointer shrink-0 transition"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      Revoke
-                    </button>
-                  )}
+                  {!u.isAdmin &&
+                    (u.status === 'revoked' ? (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => handleRestore(u.email)}
+                        title={`Restore workspace access for ${u.email}`}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-theme surface-card text-[var(--success)] hover:border-[var(--success)] disabled:opacity-50 cursor-pointer shrink-0 transition"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Restore
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => handleRevoke(u.email)}
+                        title={`Revoke access for ${u.email}`}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-theme surface-card text-muted hover:text-[var(--error)] hover:border-[var(--error)] disabled:opacity-50 cursor-pointer shrink-0 transition"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        {u.status === 'invited' ? 'Remove' : 'Revoke'}
+                      </button>
+                    ))}
                 </div>
               ))}
             </div>

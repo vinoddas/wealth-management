@@ -126,7 +126,9 @@ export interface PlaidConfigStatus {
 export interface ApprovedUserEntry {
   email: string;
   isAdmin: boolean;
-  status: 'active' | 'invited';
+  status: 'active' | 'invited' | 'revoked';
+  signupMethod?: 'admin' | 'invited' | 'self_service';
+  workspaceName?: string;
   plaidConfigured: boolean;
   plaidSource: 'byok' | 'server_default' | 'none';
   plaidEnv: string | null;
@@ -137,6 +139,7 @@ export interface ApprovedUserEntry {
 export interface ApprovedUsersResponse {
   adminEmail: string;
   appUrl: string;
+  allowSelfSignup: boolean;
   users: ApprovedUserEntry[];
 }
 
@@ -145,10 +148,13 @@ export type WorkspaceRole = 'owner' | 'editor' | 'viewer';
 export interface WorkspaceContext {
   authorized: boolean;
   email: string;
+  canCreateWorkspace?: boolean;
+  revoked?: boolean;
   role?: WorkspaceRole;
   isPlatformAdmin?: boolean;
   workspaceOwnerId?: string;
   ownerEmail?: string;
+  workspaceName?: string;
   sharedWithEmails?: string[];
   editorEmails?: string[];
 }

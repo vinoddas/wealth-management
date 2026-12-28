@@ -5,6 +5,7 @@ import {
   Bell,
   CreditCard,
   ExternalLink,
+  KeyRound,
   LayoutDashboard,
   ListOrdered,
   Lock,
@@ -13,6 +14,7 @@ import {
   Mail,
   Moon,
   PieChart,
+  PlusCircle,
   RefreshCw,
   Settings,
   ShieldCheck,
@@ -124,6 +126,9 @@ export function App() {
   const [authReady, setAuthReady] = useState(false);
   const [workspaceCtx, setWorkspaceCtx] = useState<WorkspaceContext | null>(null);
   const [workspaceLoading, setWorkspaceLoading] = useState(false);
+  const [creatingWorkspace, setCreatingWorkspace] = useState(false);
+  const [newWorkspaceName, setNewWorkspaceName] = useState('');
+  const [createWorkspaceError, setCreateWorkspaceError] = useState<string | null>(null);
   const [authAlert, setAuthAlert] = useState<{ message: string; showExternalLink?: boolean } | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [showShareModal, setShowShareModal] = useState(false);
@@ -839,11 +844,11 @@ export function App() {
           <div className="space-y-2 text-xs text-muted leading-relaxed">
             <div className="flex items-center gap-2 text-fg font-semibold text-sm">
               <ShieldCheck className="w-4 h-4 text-[var(--success)]" />
-              Private Household Access Only
+              Private, Isolated Workspaces
             </div>
             <p>
-              Sign in with your authorized Google account to view net worth, connected accounts,
-              monthly budgets, and transactions.
+              Sign in with Google to open your workspace, join an invited household, or create a
+              brand-new private Sampat workspace.
             </p>
           </div>
 
@@ -876,17 +881,180 @@ export function App() {
           </button>
 
           <p className="text-xs text-muted text-center">
-            Only the workspace owner and explicitly invited Google accounts can access data here.
+            Each workspace is strictly isolated — only you and household members you explicitly
+            invite can see your financial data.
           </p>
         </div>
       </div>
     );
   }
 
+  async function handleCreateWorkspace(e: React.FormEvent) {
+    e.preventDefault();
+    if (!user || creatingWorkspace) return;
+    setCreatingWorkspace(true);
+    setCreateWorkspaceError(null);
+    try {
+      const headers = await getAuthHeaders();
+      const resp = await fetch('/api/workspace/create', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          workspaceName: newWorkspaceName.trim() || 'Personal Wealth',
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.authorized) {
+        setCreateWorkspaceError(data.error || 'Could not create workspace. Please try again.');
+        return;
+      }
+      setWorkspaceCtx(data);
+      setNewWorkspaceName('');
+      flashStatus('Your private Sampat workspace is ready!');
+    } catch {
+      setCreateWorkspaceError('Network error while creating workspace. Please try again.');
+    } finally {
+      setCreatingWorkspace(false);
+    }
+  }
+
   // =========================================================================
-  // GATE 3: Unauthorized Signed-In Account Screen
+  // GATE 3: Self-Service Create Workspace OR Access Restricted Screen
   // =========================================================================
   if (!workspaceCtx?.authorized) {
+    if (workspaceCtx?.canCreateWorkspace) {
+      return (
+        <div className="min-h-screen surface-bg text-fg flex items-center justify-center p-6">
+          <div className="surface-card border rounded-2xl w-full max-w-lg p-7 shadow-2xl space-y-6">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-[var(--primary)] text-[var(--primary-fg)] font-bold text-base">
+                  S
+                </div>
+                <div>
+                  <h1 className="text-lg font-bold leading-tight">Create Your Workspace</h1>
+                  <p className="text-xs text-muted">Private Wealth &amp; Cash Flow</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLightTheme((v) => !v)}
+                title="Toggle light/dark theme"
+                className="p-2 rounded-lg text-muted hover:text-fg cursor-pointer"
+              >
+                {lightTheme ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+              </button>
+            </div>
+
+            {/* Signed-in Identity Pill */}
+            <div className="p-3 rounded-xl surface-bg border border-theme flex items-center gap-3">
+              {user.photoURL && !avatarFailed ? (
+                <img
+                  src={user.photoURL}
+                  alt={user.displayName || user.email || 'Account'}
+                  referrerPolicy="no-referrer"
+                  onError={() => setAvatarFailed(true)}
+                  className="w-9 h-9 rounded-full object-cover border border-theme shrink-0"
+                />
+              ) : (
+                <div className="w-9 h-9 rounded-full bg-[var(--primary)] text-[var(--primary-fg)] font-semibold text-xs flex items-center justify-center shrink-0">
+                  {getInitials(user.displayName, user.email)}
+                </div>
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-semibold text-fg truncate">
+                  {user.displayName || user.email?.split('@')[0] || 'Google Account'}
+                </div>
+                <div className="text-xs text-muted truncate">{user.email}</div>
+              </div>
+              <span className="px-2 py-0.5 rounded-full soft-primary text-[11px] font-medium shrink-0">
+                New Workspace
+              </span>
+            </div>
+
+            {/* Isolation Highlights */}
+            <div className="space-y-2.5 text-xs text-muted">
+              <div className="flex items-start gap-2.5">
+                <ShieldCheck className="w-4 h-4 text-[var(--success)] shrink-0 mt-0.5" />
+                <span>
+                  <strong className="text-fg">100% Private &amp; Isolated:</strong> Your accounts,
+                  transactions, budgets, and net worth belong strictly to this workspace.
+                </span>
+              </div>
+              <div className="flex items-start gap-2.5">
+                <KeyRound className="w-4 h-4 text-[var(--primary)] shrink-0 mt-0.5" />
+                <span>
+                  <strong className="text-fg">Your Own Plaid Quota:</strong> Connect up to 10 live
+                  banks using your own free Plaid developer keys in 2 quick steps, or track manual
+                  accounts &amp; CSVs immediately.
+                </span>
+              </div>
+              <div className="flex items-start gap-2.5">
+                <Users className="w-4 h-4 text-[var(--primary)] shrink-0 mt-0.5" />
+                <span>
+                  <strong className="text-fg">Optional Household Sharing:</strong> Invite a partner
+                  or family member to share your workspace anytime.
+                </span>
+              </div>
+            </div>
+
+            <form onSubmit={handleCreateWorkspace} className="space-y-3.5">
+              <div>
+                <label
+                  htmlFor="new-workspace-name"
+                  className="text-xs font-medium text-muted block mb-1.5"
+                >
+                  Workspace Name <span className="font-normal">(optional)</span>
+                </label>
+                <input
+                  id="new-workspace-name"
+                  type="text"
+                  maxLength={60}
+                  value={newWorkspaceName}
+                  onChange={(e) => setNewWorkspaceName(e.target.value)}
+                  placeholder="e.g., Personal Wealth, Family Finances"
+                  className="input-theme w-full rounded-xl px-3.5 py-2.5 text-sm"
+                />
+              </div>
+
+              {createWorkspaceError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl border border-[var(--error)] soft-error text-xs"
+                >
+                  {createWorkspaceError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={creatingWorkspace}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold bg-[var(--primary)] text-[var(--primary-fg)] hover:opacity-90 disabled:opacity-50 transition cursor-pointer"
+              >
+                <PlusCircle className="w-4 h-4" />
+                {creatingWorkspace ? 'Creating Your Workspace...' : 'Create My Workspace'}
+              </button>
+            </form>
+
+            <div className="pt-3 border-t border-theme space-y-2.5 text-center">
+              <p className="text-[11px] text-muted leading-relaxed">
+                Were you invited to join someone else&apos;s household? Make sure you sign in with
+                the exact Google email they added under <strong>Shared Access</strong>.
+              </p>
+              <button
+                type="button"
+                onClick={() => signOutUser()}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium border border-theme surface-bg text-muted hover:text-fg cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Sign out &amp; Switch Account
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="min-h-screen surface-bg text-fg flex items-center justify-center p-6">
         <div className="surface-card border rounded-2xl w-full max-w-md p-7 shadow-2xl space-y-5 text-center">
@@ -896,9 +1064,18 @@ export function App() {
           <div className="space-y-1.5">
             <h1 className="text-lg font-bold">Access Restricted</h1>
             <p className="text-xs text-muted leading-relaxed">
-              <strong className="text-fg">{user.email}</strong> does not have access to Sampat yet.
-              Ask the admin to approve your Google email for an independent workspace, or ask a
-              workspace owner to invite you under <strong>Shared Access</strong>.
+              {workspaceCtx?.revoked ? (
+                <>
+                  Workspace access for <strong className="text-fg">{user.email}</strong> has been
+                  disabled by the platform admin.
+                </>
+              ) : (
+                <>
+                  <strong className="text-fg">{user.email}</strong> does not have access to Sampat
+                  yet. New workspaces are currently invite-only — ask the admin to pre-approve your
+                  email, or ask a workspace owner to invite you under <strong>Shared Access</strong>.
+                </>
+              )}
             </p>
           </div>
           <button
@@ -937,15 +1114,15 @@ export function App() {
       <aside className="hidden md:flex md:flex-col md:w-60 shrink-0 surface-sidebar border-r border-theme p-4 justify-between">
         <div className="space-y-6">
           <div className="px-2 flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-lg flex items-center justify-center bg-[var(--primary)] text-[var(--primary-fg)] font-bold text-sm">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-lg flex items-center justify-center bg-[var(--primary)] text-[var(--primary-fg)] font-bold text-sm shrink-0">
                 S
               </div>
-              <div>
+              <div className="min-w-0">
                 <div className="font-semibold text-sm leading-tight">Sampat</div>
-                <div className="text-xs text-muted">
+                <div className="text-xs text-muted truncate">
                   {isOwner
-                    ? 'Personal Wealth'
+                    ? workspaceCtx.workspaceName || 'Personal Wealth'
                     : role === 'editor'
                       ? 'Shared · Editor'
                       : 'Shared · Read-only'}

@@ -603,21 +603,34 @@ function timingSafeSecretMatch(expected, provided) {
   return crypto.timingSafeEqual(a, b);
 }
 
-async function getApprovedOwnerEmails() {
+async function getPlatformAccessConfig() {
   const doc = await adminDb.collection('platformConfig').doc('access').get();
-  const approved = new Set([PRIMARY_OWNER_EMAIL]);
-  if (doc.exists) {
-    const list = Array.isArray(doc.data()?.approvedOwnerEmails)
-      ? doc.data().approvedOwnerEmails
-      : [];
-    for (const raw of list) {
+  const data = doc.exists ? doc.data() || {} : {};
+  // Default true so approved or new Google users can self-create their own isolated BYOK workspace
+  const allowSelfSignup =
+    data.allowSelfSignup !== undefined ? Boolean(data.allowSelfSignup) : true;
+
+  const approvedOwnerEmails = new Set([PRIMARY_OWNER_EMAIL]);
+  if (Array.isArray(data.approvedOwnerEmails)) {
+    for (const raw of data.approvedOwnerEmails) {
       const normalized = String(raw || '').trim().toLowerCase();
       if (normalized && EMAIL_REGEX.test(normalized)) {
-        approved.add(normalized);
+        approvedOwnerEmails.add(normalized);
       }
     }
   }
-  return approved;
+
+  const revokedOwnerEmails = new Set();
+  if (Array.isArray(data.revokedOwnerEmails)) {
+    for (const raw of data.revokedOwnerEmails) {
+      const normalized = String(raw || '').trim().toLowerCase();
+      if (normalized && EMAIL_REGEX.test(normalized) && normalized !== PRIMARY_OWNER_EMAIL) {
+        revokedOwnerEmails.add(normalized);
+      }
+    }
+  }
+
+  return { allowSelfSignup, approvedOwnerEmails, revokedOwnerEmails };
 }
 
 async function verifyBearerToken(req) {
@@ -633,18 +646,32 @@ async function resolveWorkspaceForUser(decoded) {
   if (!email || !verified) return null;
 
   const isPlatformAdmin = email === PRIMARY_OWNER_EMAIL;
-  const approvedOwners = await getApprovedOwnerEmails();
+  const accessCfg = await getPlatformAccessConfig();
 
-  // 1. Platform Admin or Admin-Approved Independent Workspace Owner
-  if (isPlatformAdmin || approvedOwners.has(email)) {
-    const wsRef = adminDb.collection('workspaces').doc(decoded.uid);
-    const wsDoc = await wsRef.get();
+  // Revoked users are blocked even when open self-signup is enabled
+  if (!isPlatformAdmin && accessCfg.revokedOwnerEmails.has(email)) {
+    return null;
+  }
+
+  const wsRef = adminDb.collection('workspaces').doc(decoded.uid);
+  const wsDoc = await wsRef.get();
+  const existingData = wsDoc.exists ? wsDoc.data() || {} : null;
+  const hasActiveOwnWorkspace = Boolean(
+    existingData &&
+      existingData.ownerId === decoded.uid &&
+      existingData.active !== false
+  );
+
+  // 1. Platform Admin, Existing Active Owner (self-created or invited), or Pre-Approved Owner
+  if (isPlatformAdmin || hasActiveOwnWorkspace || accessCfg.approvedOwnerEmails.has(email)) {
     const nowIso = new Date().toISOString();
     if (!wsDoc.exists) {
       await wsRef.set({
         ownerId: decoded.uid,
         ownerEmail: email,
+        workspaceName: 'Personal Wealth',
         active: true,
+        signupMethod: isPlatformAdmin ? 'admin' : 'invited',
         sharedWithEmails: [],
         editorEmails: [],
         createdAt: nowIso,
@@ -655,11 +682,12 @@ async function resolveWorkspaceForUser(decoded) {
         isPlatformAdmin,
         workspaceOwnerId: decoded.uid,
         ownerEmail: email,
+        workspaceName: 'Personal Wealth',
         sharedWithEmails: [],
         editorEmails: [],
       };
     }
-    const d = wsDoc.data() || {};
+    const d = existingData || {};
     if (d.active === false || !d.ownerEmail) {
       await wsRef.set(
         {
@@ -676,12 +704,13 @@ async function resolveWorkspaceForUser(decoded) {
       isPlatformAdmin,
       workspaceOwnerId: decoded.uid,
       ownerEmail: d.ownerEmail || email,
+      workspaceName: d.workspaceName || 'Personal Wealth',
       sharedWithEmails: Array.isArray(d.sharedWithEmails) ? d.sharedWithEmails : [],
       editorEmails: Array.isArray(d.editorEmails) ? d.editorEmails : [],
     };
   }
 
-  // 2. Shared Household Member (invited to an active owner's workspace — never sees BYOK Plaid setup)
+  // 2. Shared Household Member (invited to an active owner's workspace — never sees Create Workspace or BYOK Plaid setup)
   const sharedSnap = await adminDb
     .collection('workspaces')
     .where('sharedWithEmails', 'array-contains', email)
@@ -696,6 +725,7 @@ async function resolveWorkspaceForUser(decoded) {
     isPlatformAdmin: false,
     workspaceOwnerId: activeSharedDoc.id,
     ownerEmail: d.ownerEmail || PRIMARY_OWNER_EMAIL,
+    workspaceName: d.workspaceName || 'Shared Household',
     sharedWithEmails: [],
     editorEmails: [],
   };
@@ -748,32 +778,116 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', plaidConfigured: isServerDefaultPlaidConfigured(), plaidEnv: PLAID_ENV });
 });
 
-// Resolve whether the signed-in Google account is authorized (owner, editor, viewer, or unauthorized)
+// Resolve whether the signed-in Google account is authorized (owner, editor, viewer) or eligible to create a workspace
 app.get('/api/workspace/context', async (req, res) => {
   try {
     const decoded = await verifyBearerToken(req);
     if (!decoded) {
       return res.status(401).json({ error: 'Missing Authorization Bearer token' });
     }
+    const email = (decoded.email || '').trim().toLowerCase();
+    const verified = decoded.email_verified === true;
     const ws = await resolveWorkspaceForUser(decoded);
     if (!ws) {
+      const accessCfg = await getPlatformAccessConfig();
+      const revoked = accessCfg.revokedOwnerEmails.has(email);
       return res.json({
         authorized: false,
-        email: (decoded.email || '').toLowerCase(),
+        email,
+        canCreateWorkspace: Boolean(email && verified && !revoked && accessCfg.allowSelfSignup),
+        revoked,
       });
     }
     return res.json({
       authorized: true,
-      email: (decoded.email || '').toLowerCase(),
+      email,
       role: ws.role,
       isPlatformAdmin: Boolean(ws.isPlatformAdmin),
       workspaceOwnerId: ws.workspaceOwnerId,
       ownerEmail: ws.ownerEmail,
+      workspaceName: ws.workspaceName || 'Personal Wealth',
       sharedWithEmails: ws.sharedWithEmails,
       editorEmails: ws.editorEmails,
     });
   } catch (err) {
     return res.status(401).json({ error: 'Invalid or expired Firebase ID token' });
+  }
+});
+
+// Self-service workspace creation for any verified Google user (when allowSelfSignup is enabled)
+// Strictly isolated: never inherits the admin's data or Plaid credentials.
+app.post('/api/workspace/create', async (req, res) => {
+  try {
+    const decoded = await verifyBearerToken(req);
+    if (!decoded) {
+      return res.status(401).json({ error: 'Missing Authorization Bearer token' });
+    }
+    const email = (decoded.email || '').trim().toLowerCase();
+    if (!email || decoded.email_verified !== true || !EMAIL_REGEX.test(email)) {
+      return res.status(403).json({ error: 'A verified Google email address is required.' });
+    }
+
+    // If user already has an authorized workspace (owner or shared member), return it directly
+    const existing = await resolveWorkspaceForUser(decoded);
+    if (existing) {
+      return res.json({
+        authorized: true,
+        email,
+        role: existing.role,
+        isPlatformAdmin: Boolean(existing.isPlatformAdmin),
+        workspaceOwnerId: existing.workspaceOwnerId,
+        ownerEmail: existing.ownerEmail,
+        workspaceName: existing.workspaceName || 'Personal Wealth',
+        sharedWithEmails: existing.sharedWithEmails,
+        editorEmails: existing.editorEmails,
+      });
+    }
+
+    const accessCfg = await getPlatformAccessConfig();
+    if (accessCfg.revokedOwnerEmails.has(email)) {
+      return res.status(403).json({
+        error: 'Workspace access for this account has been revoked by the platform admin.',
+      });
+    }
+    if (!accessCfg.allowSelfSignup && !accessCfg.approvedOwnerEmails.has(email)) {
+      return res.status(403).json({
+        error: 'Self-service workspace creation is currently paused (invite-only mode).',
+      });
+    }
+
+    const rawName = String(req.body?.workspaceName || '').trim().slice(0, 60);
+    const workspaceName = rawName || 'Personal Wealth';
+    const nowIso = new Date().toISOString();
+
+    await adminDb.collection('workspaces').doc(decoded.uid).set(
+      {
+        ownerId: decoded.uid,
+        ownerEmail: email,
+        workspaceName,
+        active: true,
+        signupMethod: 'self_service',
+        sharedWithEmails: [],
+        editorEmails: [],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    );
+
+    return res.json({
+      authorized: true,
+      email,
+      role: 'owner',
+      isPlatformAdmin: false,
+      workspaceOwnerId: decoded.uid,
+      ownerEmail: email,
+      workspaceName,
+      sharedWithEmails: [],
+      editorEmails: [],
+    });
+  } catch (err) {
+    console.error('Failed to create workspace:', err.message);
+    return res.status(500).json({ error: 'Failed to create workspace. Please try again.' });
   }
 });
 
@@ -785,16 +899,19 @@ app.put('/api/workspace/members', requireAuth, requireOwner, async (req, res) =>
       return res.status(400).json({ error: 'Provide up to 10 valid email entries.' });
     }
     const myEmail = (req.user.email || '').trim().toLowerCase();
-    const [approvedOwners, allWorkspacesSnap] = await Promise.all([
-      getApprovedOwnerEmails(),
+    const [accessCfg, allWorkspacesSnap] = await Promise.all([
+      getPlatformAccessConfig(),
       adminDb.collection('workspaces').get(),
     ]);
 
     const otherSharedEmails = new Set();
+    const otherActiveOwnerEmails = new Set();
     for (const doc of allWorkspacesSnap.docs) {
       if (doc.id === req.workspaceOwnerId) continue;
       const d = doc.data() || {};
       if (d.active === false) continue;
+      const ownerEm = String(d.ownerEmail || '').trim().toLowerCase();
+      if (ownerEm) otherActiveOwnerEmails.add(ownerEm);
       if (Array.isArray(d.sharedWithEmails)) {
         for (const em of d.sharedWithEmails) {
           otherSharedEmails.add(String(em || '').trim().toLowerCase());
@@ -810,9 +927,9 @@ app.put('/api/workspace/members', requireAuth, requireOwner, async (req, res) =>
         return res.status(400).json({ error: `Invalid email address: ${entry?.email || ''}` });
       }
       if (email === myEmail) continue;
-      if (approvedOwners.has(email)) {
+      if (accessCfg.approvedOwnerEmails.has(email) || otherActiveOwnerEmails.has(email)) {
         return res.status(400).json({
-          error: `${email} already has an independent Sampat workspace. Remove them from Approved Users first to invite them into your shared household.`,
+          error: `${email} already has an independent Sampat workspace and cannot be added to a shared household.`,
         });
       }
       if (otherSharedEmails.has(email)) {
@@ -849,26 +966,15 @@ app.put('/api/workspace/members', requireAuth, requireOwner, async (req, res) =>
 });
 
 // ============================================================================
-// Platform Admin: Approved Independent Workspace Owners (/platformConfig/access)
+// Platform Admin: Workspaces, Sign-Up Mode & Approved Users (/platformConfig/access)
 // ============================================================================
 async function buildApprovedUsersPayload() {
-  const [accessDoc, wsSnap, plaidCfgSnap, connSnap] = await Promise.all([
-    adminDb.collection('platformConfig').doc('access').get(),
+  const [accessCfg, wsSnap, plaidCfgSnap, connSnap] = await Promise.all([
+    getPlatformAccessConfig(),
     adminDb.collection('workspaces').get(),
     adminDb.collection('userPlaidConfigs').get(),
     adminDb.collection('plaidConnections').get(),
   ]);
-
-  const rawList = accessDoc.exists && Array.isArray(accessDoc.data()?.approvedOwnerEmails)
-    ? accessDoc.data().approvedOwnerEmails
-    : [];
-  const uniqueApproved = Array.from(
-    new Set(
-      rawList
-        .map((e) => String(e || '').trim().toLowerCase())
-        .filter((e) => e && EMAIL_REGEX.test(e) && e !== PRIMARY_OWNER_EMAIL)
-    )
-  );
 
   const wsByEmail = new Map();
   for (const doc of wsSnap.docs) {
@@ -888,34 +994,55 @@ async function buildApprovedUsersPayload() {
     if (oid) connCountByOwnerId.set(oid, (connCountByOwnerId.get(oid) || 0) + 1);
   }
 
-  const allEmails = [PRIMARY_OWNER_EMAIL, ...uniqueApproved];
-  const users = allEmails.map((email) => {
-    const isAdmin = email === PRIMARY_OWNER_EMAIL;
-    const ws = wsByEmail.get(email);
-    const byok = ws ? byokByOwnerId.get(ws.id) : null;
-    const hasByok = Boolean(byok?.plaidClientId && byok?.encryptedPlaidSecret);
-    const hasServerDefault = isAdmin && isServerDefaultPlaidConfigured();
-    const plaidSource = hasByok ? 'byok' : hasServerDefault ? 'server_default' : 'none';
-    const plaidEnv = hasByok
-      ? String(byok.plaidEnv || 'production').toLowerCase()
-      : hasServerDefault
-        ? PLAID_ENV
-        : null;
-    return {
-      email,
-      isAdmin,
-      status: ws ? 'active' : 'invited',
-      plaidConfigured: plaidSource !== 'none',
-      plaidSource,
-      plaidEnv,
-      connectedBanksCount: ws ? connCountByOwnerId.get(ws.id) || 0 : 0,
-      sharedMembersCount: ws && Array.isArray(ws.sharedWithEmails) ? ws.sharedWithEmails.length : 0,
-    };
-  });
+  // Union of admin + active/existing workspace owners + pre-approved emails + revoked emails
+  const emailSet = new Set([PRIMARY_OWNER_EMAIL]);
+  for (const em of wsByEmail.keys()) emailSet.add(em);
+  for (const em of accessCfg.approvedOwnerEmails) emailSet.add(em);
+  for (const em of accessCfg.revokedOwnerEmails) emailSet.add(em);
+
+  const users = Array.from(emailSet)
+    .map((email) => {
+      const isAdmin = email === PRIMARY_OWNER_EMAIL;
+      const ws = wsByEmail.get(email);
+      const isRevoked = !isAdmin && (accessCfg.revokedOwnerEmails.has(email) || ws?.active === false);
+      const status = isRevoked ? 'revoked' : ws ? 'active' : 'invited';
+      const byok = ws ? byokByOwnerId.get(ws.id) : null;
+      const hasByok = Boolean(byok?.plaidClientId && byok?.encryptedPlaidSecret);
+      const hasServerDefault = isAdmin && isServerDefaultPlaidConfigured();
+      const plaidSource = hasByok ? 'byok' : hasServerDefault ? 'server_default' : 'none';
+      const plaidEnv = hasByok
+        ? String(byok.plaidEnv || 'production').toLowerCase()
+        : hasServerDefault
+          ? PLAID_ENV
+          : null;
+      return {
+        email,
+        isAdmin,
+        status,
+        signupMethod: isAdmin
+          ? 'admin'
+          : ws?.signupMethod === 'self_service'
+            ? 'self_service'
+            : 'invited',
+        workspaceName: ws?.workspaceName || '',
+        plaidConfigured: plaidSource !== 'none',
+        plaidSource,
+        plaidEnv,
+        connectedBanksCount: ws ? connCountByOwnerId.get(ws.id) || 0 : 0,
+        sharedMembersCount: ws && Array.isArray(ws.sharedWithEmails) ? ws.sharedWithEmails.length : 0,
+      };
+    })
+    .sort((a, b) => {
+      if (a.isAdmin !== b.isAdmin) return a.isAdmin ? -1 : 1;
+      const rank = { active: 0, invited: 1, revoked: 2 };
+      if (rank[a.status] !== rank[b.status]) return rank[a.status] - rank[b.status];
+      return a.email.localeCompare(b.email);
+    });
 
   return {
     adminEmail: PRIMARY_OWNER_EMAIL,
     appUrl: APP_PUBLIC_URL,
+    allowSelfSignup: accessCfg.allowSelfSignup,
     users,
   };
 }
@@ -932,12 +1059,12 @@ app.get('/api/admin/approved-users', requireAuth, requirePlatformAdmin, async (_
 
 app.put('/api/admin/approved-users', requireAuth, requirePlatformAdmin, async (req, res) => {
   try {
-    const emails = Array.isArray(req.body?.emails) ? req.body.emails : null;
-    if (!emails || emails.length > 50) {
-      return res.status(400).json({ error: 'Provide up to 50 valid email addresses.' });
-    }
+    const current = await getPlatformAccessConfig();
+    let allowSelfSignup = current.allowSelfSignup;
+    const approvedSet = new Set(current.approvedOwnerEmails);
+    approvedSet.delete(PRIMARY_OWNER_EMAIL);
+    const revokedSet = new Set(current.revokedOwnerEmails);
 
-    // Prevent confusion: do not allow adding someone who is currently in the admin's own Shared Household
     const adminWsDoc = await adminDb.collection('workspaces').doc(req.workspaceOwnerId).get();
     const adminSharedSet = new Set(
       (adminWsDoc.exists && Array.isArray(adminWsDoc.data()?.sharedWithEmails)
@@ -946,57 +1073,104 @@ app.put('/api/admin/approved-users', requireAuth, requirePlatformAdmin, async (r
       ).map((e) => String(e || '').trim().toLowerCase())
     );
 
-    const nextSet = new Set();
-    for (const raw of emails) {
-      const email = String(raw || '').trim().toLowerCase();
-      if (!EMAIL_REGEX.test(email) || email.length > 320) {
-        return res.status(400).json({ error: `Invalid email address: ${raw || ''}` });
-      }
-      if (email === PRIMARY_OWNER_EMAIL) continue;
-      if (adminSharedSet.has(email)) {
-        return res.status(400).json({
-          error: `${email} is currently in your Shared Household. Remove them from Shared Access first if you want them to have their own independent workspace.`,
-        });
-      }
-      nextSet.add(email);
+    const nowIso = new Date().toISOString();
+    const wsSnap = await adminDb.collection('workspaces').get();
+    const wsDocsByEmail = new Map();
+    for (const doc of wsSnap.docs) {
+      const em = String(doc.data()?.ownerEmail || '').trim().toLowerCase();
+      if (em) wsDocsByEmail.set(em, doc);
     }
 
-    const approvedOwnerEmails = Array.from(nextSet);
-    const nowIso = new Date().toISOString();
+    if (typeof req.body?.allowSelfSignup === 'boolean') {
+      allowSelfSignup = req.body.allowSelfSignup;
+    }
+
+    if (typeof req.body?.addEmail === 'string' && req.body.addEmail.trim()) {
+      const email = req.body.addEmail.trim().toLowerCase();
+      if (!EMAIL_REGEX.test(email) || email.length > 320) {
+        return res.status(400).json({ error: `Invalid email address: ${req.body.addEmail}` });
+      }
+      if (email === PRIMARY_OWNER_EMAIL) {
+        return res.status(400).json({ error: 'Your admin account is always approved.' });
+      }
+      if (adminSharedSet.has(email)) {
+        return res.status(400).json({
+          error: `${email} is currently in your Shared Household. Remove them from Shared Access first if you want them to have an independent workspace.`,
+        });
+      }
+      approvedSet.add(email);
+      revokedSet.delete(email);
+      const existingWs = wsDocsByEmail.get(email);
+      if (existingWs) {
+        await existingWs.ref.set({ active: true, updatedAt: nowIso }, { merge: true });
+      }
+    }
+
+    if (typeof req.body?.revokeEmail === 'string' && req.body.revokeEmail.trim()) {
+      const email = req.body.revokeEmail.trim().toLowerCase();
+      if (email !== PRIMARY_OWNER_EMAIL && EMAIL_REGEX.test(email)) {
+        approvedSet.delete(email);
+        const existingWs = wsDocsByEmail.get(email);
+        if (existingWs) {
+          revokedSet.add(email);
+          await existingWs.ref.set({ active: false, updatedAt: nowIso }, { merge: true });
+        } else {
+          // Was only an unused invite — remove cleanly
+          revokedSet.delete(email);
+        }
+      }
+    }
+
+    if (typeof req.body?.restoreEmail === 'string' && req.body.restoreEmail.trim()) {
+      const email = req.body.restoreEmail.trim().toLowerCase();
+      if (email !== PRIMARY_OWNER_EMAIL && EMAIL_REGEX.test(email)) {
+        revokedSet.delete(email);
+        approvedSet.add(email);
+        const existingWs = wsDocsByEmail.get(email);
+        if (existingWs) {
+          await existingWs.ref.set({ active: true, updatedAt: nowIso }, { merge: true });
+        }
+      }
+    }
+
+    // Backwards-compatible bulk emails list support
+    if (Array.isArray(req.body?.emails)) {
+      if (req.body.emails.length > 50) {
+        return res.status(400).json({ error: 'Provide up to 50 valid email addresses.' });
+      }
+      approvedSet.clear();
+      for (const raw of req.body.emails) {
+        const email = String(raw || '').trim().toLowerCase();
+        if (!EMAIL_REGEX.test(email) || email.length > 320) {
+          return res.status(400).json({ error: `Invalid email address: ${raw || ''}` });
+        }
+        if (email === PRIMARY_OWNER_EMAIL) continue;
+        if (adminSharedSet.has(email)) {
+          return res.status(400).json({
+            error: `${email} is currently in your Shared Household. Remove them from Shared Access first.`,
+          });
+        }
+        approvedSet.add(email);
+        revokedSet.delete(email);
+      }
+    }
 
     await adminDb.collection('platformConfig').doc('access').set(
       {
         adminEmail: PRIMARY_OWNER_EMAIL,
-        approvedOwnerEmails,
+        allowSelfSignup,
+        approvedOwnerEmails: Array.from(approvedSet),
+        revokedOwnerEmails: Array.from(revokedSet),
         updatedAt: nowIso,
       },
       { merge: true }
     );
 
-    // Sync workspace active flags so revoking an approved user immediately revokes direct Firestore SDK access too
-    const wsSnap = await adminDb.collection('workspaces').get();
-    const batch = adminDb.batch();
-    let batchCount = 0;
-    for (const doc of wsSnap.docs) {
-      const d = doc.data() || {};
-      const ownerEmail = String(d.ownerEmail || '').trim().toLowerCase();
-      if (!ownerEmail || ownerEmail === PRIMARY_OWNER_EMAIL) continue;
-      const shouldBeActive = nextSet.has(ownerEmail);
-      const currentlyActive = d.active !== false;
-      if (shouldBeActive !== currentlyActive) {
-        batch.set(doc.ref, { active: shouldBeActive, updatedAt: nowIso }, { merge: true });
-        batchCount++;
-      }
-    }
-    if (batchCount > 0) {
-      await batch.commit();
-    }
-
     const payload = await buildApprovedUsersPayload();
     res.json({ ok: true, ...payload });
   } catch (err) {
     console.error('Failed to update approved users:', err.message);
-    res.status(500).json({ error: 'Failed to update approved users.' });
+    res.status(500).json({ error: 'Failed to update workspace access settings.' });
   }
 });
 
