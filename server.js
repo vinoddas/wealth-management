@@ -891,6 +891,28 @@ app.post('/api/workspace/create', async (req, res) => {
   }
 });
 
+// Owner-only: rename workspace display name
+app.put('/api/workspace/name', requireAuth, requireOwner, async (req, res) => {
+  try {
+    const rawName = String(req.body?.workspaceName || '').trim();
+    if (!rawName || rawName.length > 60) {
+      return res.status(400).json({ error: 'Enter a workspace name between 1 and 60 characters.' });
+    }
+    const nowIso = new Date().toISOString();
+    await adminDb.collection('workspaces').doc(req.workspaceOwnerId).set(
+      {
+        workspaceName: rawName,
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    );
+    res.json({ ok: true, workspaceName: rawName });
+  } catch (err) {
+    console.error('Failed to rename workspace:', err.message);
+    res.status(500).json({ error: 'Failed to rename workspace.' });
+  }
+});
+
 // Owner-only: update shared household members & their roles (viewer vs editor)
 app.put('/api/workspace/members', requireAuth, requireOwner, async (req, res) => {
   try {

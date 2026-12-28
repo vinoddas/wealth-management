@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
   Download,
   Eye,
   Mail,
   Moon,
+  Pencil,
   Send,
   Sun,
   Tag,
@@ -28,12 +30,14 @@ interface SettingsViewProps {
   role?: WorkspaceRole;
   isPlatformAdmin?: boolean;
   plaidConfigured?: boolean;
+  workspaceName: string;
   ownerEmail: string;
   sharedMemberCount: number;
   lightTheme: boolean;
   unreadAlertCount: number;
   checkingAlerts: boolean;
   onToggleTheme: () => void;
+  onRenameWorkspace?: (nextName: string) => Promise<void>;
   onOpenShareModal?: () => void;
   onOpenCategories: () => void;
   onOpenSummaryPreview: () => void;
@@ -94,12 +98,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   role,
   isPlatformAdmin = false,
   plaidConfigured = true,
+  workspaceName,
   ownerEmail,
   sharedMemberCount,
   lightTheme,
   unreadAlertCount,
   checkingAlerts,
   onToggleTheme,
+  onRenameWorkspace,
   onOpenShareModal,
   onOpenCategories,
   onOpenSummaryPreview,
@@ -114,12 +120,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [sendingTest, setSendingTest] = useState(false);
+  const [nameInput, setNameInput] = useState(workspaceName);
+  const [savingName, setSavingName] = useState(false);
+  const [nameSaved, setNameSaved] = useState(false);
   const [testMonthKey, setTestMonthKey] = useState<string>(() =>
     shiftMonthKey(getCurrentMonthKey(), -1)
   );
   const [feedback, setFeedback] = useState<{ kind: 'success' | 'error'; text: string } | null>(
     null
   );
+
+  useEffect(() => {
+    setNameInput(workspaceName);
+  }, [workspaceName]);
 
   const isOwner = role === 'owner';
   const currentMonthKey = getCurrentMonthKey();
@@ -540,9 +553,79 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {isPlatformAdmin && <AdminApprovedUsersCard onStatusMessage={onStatusMessage} />}
 
       {/* ================================================================= */}
-      {/* 5. APPEARANCE, HOUSEHOLD ACCESS & WORKSPACE TOOLS                 */}
+      {/* 5. WORKSPACE NAME, APPEARANCE, HOUSEHOLD ACCESS & TOOLS           */}
       {/* ================================================================= */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+        {/* Workspace Name */}
+        <section className="surface-card border rounded-2xl p-5 md:col-span-2 flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1 min-w-0">
+            <div className="font-semibold text-sm text-fg flex items-center gap-1.5">
+              <Pencil className="w-3.5 h-3.5 text-[var(--primary)]" />
+              Workspace Name
+            </div>
+            <div className="text-muted">
+              {isOwner
+                ? 'Shown in the sidebar and to anyone you share this household workspace with'
+                : `Shared workspace name (managed by ${ownerEmail})`}
+            </div>
+          </div>
+
+          {isOwner && onRenameWorkspace ? (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const trimmed = nameInput.trim();
+                if (!trimmed || trimmed === workspaceName) return;
+                setSavingName(true);
+                setFeedback(null);
+                try {
+                  await onRenameWorkspace(trimmed);
+                  setNameSaved(true);
+                  setTimeout(() => setNameSaved(false), 2000);
+                } catch (err) {
+                  setFeedback({
+                    kind: 'error',
+                    text: err instanceof Error ? err.message : 'Failed to rename workspace.',
+                  });
+                } finally {
+                  setSavingName(false);
+                }
+              }}
+              className="flex flex-wrap sm:flex-nowrap items-center gap-2 w-full sm:w-auto"
+            >
+              <input
+                type="text"
+                required
+                maxLength={60}
+                value={nameInput}
+                onChange={(e) => setNameInput(e.target.value)}
+                placeholder="e.g., Personal Wealth, Family Finances"
+                className="input-theme flex-1 sm:w-64 rounded-lg px-3 py-1.5 text-xs"
+              />
+              <button
+                type="submit"
+                disabled={savingName || !nameInput.trim() || nameInput.trim() === workspaceName}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-medium bg-[var(--primary)] text-[var(--primary-fg)] hover:opacity-90 disabled:opacity-50 cursor-pointer shrink-0 transition"
+              >
+                {nameSaved ? (
+                  <>
+                    <Check className="w-3.5 h-3.5" />
+                    Saved
+                  </>
+                ) : savingName ? (
+                  'Saving...'
+                ) : (
+                  'Save Name'
+                )}
+              </button>
+            </form>
+          ) : (
+            <span className="px-3 py-1.5 rounded-lg surface-bg border border-theme font-semibold text-fg shrink-0">
+              {workspaceName}
+            </span>
+          )}
+        </section>
+
         {/* Appearance */}
         <section className="surface-card border rounded-2xl p-5 flex items-center justify-between gap-3">
           <div className="space-y-1">

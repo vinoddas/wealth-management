@@ -781,6 +781,21 @@ export function App() {
     flashStatus('Updated shared access permissions.');
   }
 
+  async function handleRenameWorkspace(nextName: string) {
+    const headers = await getAuthHeaders();
+    const resp = await fetch('/api/workspace/name', {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ workspaceName: nextName }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      throw new Error(data.error || 'Failed to rename workspace.');
+    }
+    setWorkspaceCtx((prev) => (prev ? { ...prev, workspaceName: data.workspaceName } : prev));
+    flashStatus(`Workspace renamed to "${data.workspaceName}".`);
+  }
+
   async function handleExportBackup() {
     if (!user) return;
     const headers = await getAuthHeaders();
@@ -1253,11 +1268,18 @@ export function App() {
       {/* Mobile Top Nav */}
       <header className="md:hidden sticky top-0 z-20 surface-sidebar border-b border-theme">
         <div className="flex items-center justify-between px-4 py-2.5">
-          <div className="flex items-center gap-2">
-            <div className="w-7 h-7 rounded-lg flex items-center justify-center bg-[var(--primary)] text-[var(--primary-fg)] font-bold text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="w-7 h-7 rounded-lg flex items-center justify-center bg-[var(--primary)] text-[var(--primary-fg)] font-bold text-xs shrink-0">
               S
             </div>
-            <span className="font-semibold text-sm">Sampat</span>
+            <div className="min-w-0 leading-tight">
+              <div className="font-semibold text-sm">Sampat</div>
+              {workspaceCtx.workspaceName && workspaceCtx.workspaceName !== 'Personal Wealth' && (
+                <div className="text-[10px] text-muted truncate max-w-[140px]">
+                  {workspaceCtx.workspaceName}
+                </div>
+              )}
+            </div>
           </div>
           <div className="flex items-center gap-1.5">
             <button
@@ -1337,7 +1359,14 @@ export function App() {
         {!isOwner && (
           <div className="surface-card border rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
             <span>
-              Viewing shared household workspace owned by{' '}
+              Viewing{' '}
+              {workspaceCtx.workspaceName && workspaceCtx.workspaceName !== 'Shared Household' ? (
+                <>
+                  <strong className="text-fg">{workspaceCtx.workspaceName}</strong> shared by{' '}
+                </>
+              ) : (
+                'shared household workspace owned by '
+              )}
               <strong className="text-fg">{workspaceCtx.ownerEmail}</strong> (
               {role === 'editor' ? 'Editor access' : 'Read-only access'}).
             </span>
@@ -1591,12 +1620,14 @@ export function App() {
             role={role}
             isPlatformAdmin={Boolean(workspaceCtx.isPlatformAdmin)}
             plaidConfigured={plaidStatus ? Boolean(plaidStatus.configured) : true}
+            workspaceName={workspaceCtx.workspaceName || 'Personal Wealth'}
             ownerEmail={workspaceCtx.ownerEmail || user.email || ''}
             sharedMemberCount={sharedMembers.length}
             lightTheme={lightTheme}
             unreadAlertCount={unreadAlertCount}
             checkingAlerts={checkingAlerts}
             onToggleTheme={() => setLightTheme((v) => !v)}
+            onRenameWorkspace={isOwner ? handleRenameWorkspace : undefined}
             onOpenShareModal={isOwner ? () => setShowShareModal(true) : undefined}
             onOpenCategories={() => openCategoriesModal('list')}
             onOpenSummaryPreview={() => setSummaryModal({ open: true, tab: 'preview' })}
