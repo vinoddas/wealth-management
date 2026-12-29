@@ -13,6 +13,8 @@ import {
   LogOut,
   Mail,
   Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   PieChart,
   PlusCircle,
   Redo2,
@@ -217,6 +219,24 @@ export function App() {
   const [quickFilter, setQuickFilter] = useState<QuickFilter>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [lightTheme, setLightTheme] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('sampat_sidebar_collapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('sampat_sidebar_collapsed', String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, []);
   const [syncing, setSyncing] = useState(false);
 
   // Live Firestore state (populated after sign-in + authorization, or seeded in-memory in /demo)
@@ -2335,47 +2355,83 @@ export function App() {
 
   return (
     <div className="min-h-screen flex flex-col md:flex-row surface-bg text-fg">
-      {/* Desktop Sidebar */}
-      <aside className="hidden md:flex md:flex-col md:w-60 shrink-0 surface-sidebar border-r border-theme p-4 justify-between">
-        <div className="space-y-6">
-          <div className="px-2 flex items-center justify-between">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-lg flex items-center justify-center brand-gradient font-bold text-sm shrink-0">
+      {/* Desktop Sidebar (Collapsible) */}
+      <aside
+        className={`hidden md:flex md:flex-col md:sticky md:top-0 md:h-screen md:overflow-y-auto shrink-0 surface-sidebar border-r border-theme justify-between transition-[width] duration-200 ${
+          sidebarCollapsed ? 'md:w-[72px] p-2.5' : 'md:w-60 p-4'
+        }`}
+      >
+        <div className={sidebarCollapsed ? 'space-y-4' : 'space-y-6'}>
+          {sidebarCollapsed ? (
+            <div className="flex flex-col items-center gap-2 pt-0.5">
+              <button
+                type="button"
+                onClick={toggleSidebarCollapsed}
+                title="Expand sidebar"
+                aria-label="Expand sidebar"
+                className="w-9 h-9 rounded-lg flex items-center justify-center brand-gradient font-bold text-sm cursor-pointer hover:opacity-95 transition"
+              >
                 S
-              </div>
-              <div className="min-w-0">
-                <div className="font-semibold text-sm leading-tight">Sampat</div>
-                <div className="text-xs text-muted truncate">
-                  {isOwner
-                    ? workspaceCtx.workspaceName || 'Personal Wealth'
-                    : role === 'editor'
-                      ? 'Shared · Editor'
-                      : 'Shared · Read-only'}
+              </button>
+              <button
+                type="button"
+                onClick={toggleSidebarCollapsed}
+                title="Expand sidebar"
+                aria-label="Expand sidebar"
+                className="p-1.5 rounded-lg text-muted hover:text-fg hover:bg-[color-mix(in_srgb,var(--fg)_6%,transparent)] cursor-pointer transition"
+              >
+                <PanelLeftOpen className="w-4 h-4" />
+              </button>
+            </div>
+          ) : (
+            <div className="px-1 flex items-center justify-between gap-1">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-lg flex items-center justify-center brand-gradient font-bold text-sm shrink-0">
+                  S
+                </div>
+                <div className="min-w-0">
+                  <div className="font-semibold text-sm leading-tight">Sampat</div>
+                  <div className="text-xs text-muted truncate">
+                    {isOwner
+                      ? workspaceCtx.workspaceName || 'Personal Wealth'
+                      : role === 'editor'
+                        ? 'Shared · Editor'
+                        : 'Shared · Read-only'}
+                  </div>
                 </div>
               </div>
+              <div className="flex items-center gap-0.5 shrink-0">
+                <button
+                  onClick={() => setShowAlertsModal(true)}
+                  title={unreadAlertCount > 0 ? `${unreadAlertCount} unread alerts` : 'Alerts'}
+                  className="relative p-1.5 rounded-lg text-muted hover:text-fg cursor-pointer"
+                >
+                  <Bell className="w-4 h-4" />
+                  {unreadAlertCount > 0 && (
+                    <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-[var(--error)] text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                      {unreadAlertCount > 9 ? '9+' : unreadAlertCount}
+                    </span>
+                  )}
+                </button>
+                <button
+                  onClick={() => setLightTheme((v) => !v)}
+                  title="Toggle light/dark theme"
+                  className="p-1.5 rounded-lg text-muted hover:text-fg cursor-pointer"
+                >
+                  {lightTheme ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={toggleSidebarCollapsed}
+                  title="Collapse sidebar"
+                  aria-label="Collapse sidebar"
+                  className="p-1.5 rounded-lg text-muted hover:text-fg cursor-pointer"
+                >
+                  <PanelLeftClose className="w-4 h-4" />
+                </button>
+              </div>
             </div>
-            <div className="flex items-center gap-1">
-              <button
-                onClick={() => setShowAlertsModal(true)}
-                title={unreadAlertCount > 0 ? `${unreadAlertCount} unread alerts` : 'Alerts'}
-                className="relative p-1.5 rounded-lg text-muted hover:text-fg cursor-pointer"
-              >
-                <Bell className="w-4 h-4" />
-                {unreadAlertCount > 0 && (
-                  <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-[var(--error)] text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
-                    {unreadAlertCount > 9 ? '9+' : unreadAlertCount}
-                  </span>
-                )}
-              </button>
-              <button
-                onClick={() => setLightTheme((v) => !v)}
-                title="Toggle light/dark theme"
-                className="p-1.5 rounded-lg text-muted hover:text-fg cursor-pointer"
-              >
-                {lightTheme ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
-              </button>
-            </div>
-          </div>
+          )}
 
           <nav className="space-y-1">
             {navItems.map((item) => {
@@ -2384,72 +2440,101 @@ export function App() {
                 <button
                   key={item.id}
                   onClick={() => setActiveTab(item.id)}
-                  className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition cursor-pointer ${
-                    active ? 'soft-primary font-semibold' : 'text-muted hover:text-fg'
-                  }`}
+                  title={
+                    sidebarCollapsed
+                      ? item.badge !== undefined
+                        ? `${item.label} (${item.badge})`
+                        : item.label
+                      : undefined
+                  }
+                  aria-label={item.label}
+                  className={`relative w-full flex items-center rounded-lg text-sm transition cursor-pointer ${
+                    sidebarCollapsed ? 'justify-center px-0 py-2.5' : 'gap-2.5 px-3 py-2'
+                  } ${active ? 'soft-primary font-semibold' : 'text-muted hover:text-fg'}`}
                 >
                   {item.icon}
-                  <span>{item.label}</span>
-                  {item.badge !== undefined && (
-                    <span className="ml-auto text-xs px-1.5 py-0.5 rounded-full soft-warning tabular-nums">
-                      {item.badge}
-                    </span>
-                  )}
+                  {!sidebarCollapsed && <span>{item.label}</span>}
+                  {item.badge !== undefined &&
+                    (sidebarCollapsed ? (
+                      <span className="absolute top-1 right-1.5 min-w-[15px] h-3.5 px-1 rounded-full bg-[var(--warning)] text-black text-[9px] font-bold flex items-center justify-center tabular-nums">
+                        {item.badge > 9 ? '9+' : item.badge}
+                      </span>
+                    ) : (
+                      <span className="ml-auto text-xs px-1.5 py-0.5 rounded-full soft-warning tabular-nums">
+                        {item.badge}
+                      </span>
+                    ))}
                 </button>
               );
             })}
           </nav>
 
-          <div className="pt-4 border-t border-theme px-2 space-y-2">
-            <div className="text-xs font-medium text-muted">Net Worth</div>
-            <div className="text-lg font-bold tabular-nums">
-              {formatCents(wealth.netWorthCents, false)}
+          {!sidebarCollapsed && (
+            <div className="pt-4 border-t border-theme px-2 space-y-2">
+              <div className="text-xs font-medium text-muted">Net Worth</div>
+              <div className="text-lg font-bold tabular-nums">
+                {formatCents(wealth.netWorthCents, false)}
+              </div>
+              <div className="flex items-center justify-between text-xs text-muted">
+                <span>Assets</span>
+                <span className="tabular-nums text-fg">
+                  {formatCents(wealth.assetsCents, false)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-xs text-muted">
+                <span>Liabilities</span>
+                <span className="tabular-nums text-fg">
+                  {formatCents(wealth.liabilitiesCents, false)}
+                </span>
+              </div>
             </div>
-            <div className="flex items-center justify-between text-xs text-muted">
-              <span>Assets</span>
-              <span className="tabular-nums text-fg">{formatCents(wealth.assetsCents, false)}</span>
-            </div>
-            <div className="flex items-center justify-between text-xs text-muted">
-              <span>Liabilities</span>
-              <span className="tabular-nums text-fg">
-                {formatCents(wealth.liabilitiesCents, false)}
-              </span>
-            </div>
-          </div>
+          )}
         </div>
 
         <div className="space-y-2 pt-4 border-t border-theme">
           <button
             onClick={() => setShowAssistantDrawer(true)}
-            className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold brand-gradient hover:opacity-95 cursor-pointer transition shadow-sm"
+            title="Ask Sampat AI"
+            aria-label="Ask Sampat AI"
+            className={`w-full flex items-center rounded-xl text-xs font-semibold brand-gradient hover:opacity-95 cursor-pointer transition shadow-sm ${
+              sidebarCollapsed ? 'justify-center p-2.5' : 'justify-between px-3 py-2'
+            }`}
           >
             <span className="inline-flex items-center gap-2">
-              <Sparkles className="w-3.5 h-3.5" />
-              Ask Sampat AI
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              {!sidebarCollapsed && 'Ask Sampat AI'}
             </span>
-            <span className="text-[10px] opacity-85 font-medium">Beta</span>
+            {!sidebarCollapsed && <span className="text-[10px] opacity-85 font-medium">Beta</span>}
           </button>
 
           <button
             onClick={() => setSummaryModal({ open: true, tab: 'preview' })}
-            className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium border border-theme surface-card hover:opacity-90 cursor-pointer"
+            title="Monthly Summaries"
+            aria-label="Monthly Summaries"
+            className={`w-full flex items-center rounded-lg text-xs font-medium border border-theme surface-card hover:opacity-90 cursor-pointer ${
+              sidebarCollapsed ? 'justify-center p-2.5' : 'justify-between px-3 py-2'
+            }`}
           >
             <span className="inline-flex items-center gap-2">
-              <Mail className="w-3.5 h-3.5 text-[var(--primary)]" />
-              Monthly Summaries
+              <Mail className="w-3.5 h-3.5 text-[var(--primary)] shrink-0" />
+              {!sidebarCollapsed && 'Monthly Summaries'}
             </span>
           </button>
 
           {isOwner && (
             <button
               onClick={() => setShowShareModal(true)}
-              className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium border border-theme surface-card hover:opacity-90 cursor-pointer"
+              title="Shared Access"
+              aria-label="Shared Access"
+              className={`relative w-full flex items-center rounded-lg text-xs font-medium border border-theme surface-card hover:opacity-90 cursor-pointer ${
+                sidebarCollapsed ? 'justify-center p-2.5' : 'justify-between px-3 py-2'
+              }`}
             >
               <span className="inline-flex items-center gap-2">
-                <Users className="w-3.5 h-3.5 text-[var(--primary)]" />
-                Shared Access
+                <Users className="w-3.5 h-3.5 text-[var(--primary)] shrink-0" />
+                {!sidebarCollapsed && 'Shared Access'}
               </span>
-              {sharedMembers.length > 0 && (
+              {!sidebarCollapsed && sharedMembers.length > 0 && (
                 <span className="px-1.5 py-0.5 rounded-full soft-primary tabular-nums">
                   {sharedMembers.length}
                 </span>
@@ -2461,28 +2546,68 @@ export function App() {
             <button
               disabled={syncing}
               onClick={() => handleSync()}
-              className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-medium border border-theme surface-card hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              title={syncing ? 'Refreshing...' : 'Refresh All Accounts'}
+              aria-label="Refresh All Accounts"
+              className={`w-full flex items-center justify-center rounded-lg text-xs font-medium border border-theme surface-card hover:opacity-90 disabled:opacity-50 cursor-pointer ${
+                sidebarCollapsed ? 'p-2.5' : 'gap-2 px-3 py-2'
+              }`}
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-              <span>{syncing ? 'Refreshing...' : 'Refresh All Accounts'}</span>
+              <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${syncing ? 'animate-spin' : ''}`} />
+              {!sidebarCollapsed && (
+                <span>{syncing ? 'Refreshing...' : 'Refresh All Accounts'}</span>
+              )}
             </button>
           )}
 
-          <div className="flex items-center justify-between px-1 pt-1">
-            <div className="min-w-0">
-              <div className="text-xs font-medium truncate">
-                {activeDisplayName || 'Authorized User'}
-              </div>
-              <div className="text-xs text-muted truncate">{activeEmail}</div>
+          {sidebarCollapsed ? (
+            <div className="flex flex-col items-center gap-1 pt-1">
+              <button
+                onClick={() => setShowAlertsModal(true)}
+                title={unreadAlertCount > 0 ? `${unreadAlertCount} unread alerts` : 'Alerts'}
+                aria-label="Alerts"
+                className="relative p-2 rounded-lg text-muted hover:text-fg cursor-pointer"
+              >
+                <Bell className="w-4 h-4" />
+                {unreadAlertCount > 0 && (
+                  <span className="absolute top-0.5 right-0.5 min-w-[15px] h-3.5 px-1 rounded-full bg-[var(--error)] text-white text-[9px] font-bold flex items-center justify-center tabular-nums">
+                    {unreadAlertCount > 9 ? '9+' : unreadAlertCount}
+                  </span>
+                )}
+              </button>
+              <button
+                onClick={() => setLightTheme((v) => !v)}
+                title="Toggle light/dark theme"
+                aria-label="Toggle theme"
+                className="p-2 rounded-lg text-muted hover:text-fg cursor-pointer"
+              >
+                {lightTheme ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+              </button>
+              <button
+                onClick={() => (isDemoMode ? handleExitDemo() : signOutUser())}
+                title={isDemoMode ? 'Exit Demo & Sign In' : 'Sign out'}
+                aria-label={isDemoMode ? 'Exit Demo & Sign In' : 'Sign out'}
+                className="p-2 rounded-lg text-muted hover:text-fg cursor-pointer"
+              >
+                {isDemoMode ? <LogIn className="w-4 h-4" /> : <LogOut className="w-4 h-4" />}
+              </button>
             </div>
-            <button
-              onClick={() => (isDemoMode ? handleExitDemo() : signOutUser())}
-              title={isDemoMode ? 'Exit Demo & Sign In' : 'Sign out'}
-              className="p-1.5 rounded-lg text-muted hover:text-fg cursor-pointer shrink-0"
-            >
-              {isDemoMode ? <LogIn className="w-3.5 h-3.5" /> : <LogOut className="w-3.5 h-3.5" />}
-            </button>
-          </div>
+          ) : (
+            <div className="flex items-center justify-between px-1 pt-1">
+              <div className="min-w-0">
+                <div className="text-xs font-medium truncate">
+                  {activeDisplayName || 'Authorized User'}
+                </div>
+                <div className="text-xs text-muted truncate">{activeEmail}</div>
+              </div>
+              <button
+                onClick={() => (isDemoMode ? handleExitDemo() : signOutUser())}
+                title={isDemoMode ? 'Exit Demo & Sign In' : 'Sign out'}
+                className="p-1.5 rounded-lg text-muted hover:text-fg cursor-pointer shrink-0"
+              >
+                {isDemoMode ? <LogIn className="w-3.5 h-3.5" /> : <LogOut className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+          )}
         </div>
       </aside>
 
@@ -2583,7 +2708,11 @@ export function App() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 min-w-0 p-4 sm:p-6 pb-20 max-w-7xl w-full mx-auto space-y-5">
+      <main
+        className={`flex-1 min-w-0 p-4 sm:p-6 pb-20 w-full mx-auto space-y-5 transition-[max-width] duration-200 ${
+          sidebarCollapsed ? 'max-w-[1440px]' : 'max-w-7xl'
+        }`}
+      >
         {/* Interactive Demo Mode Banner */}
         {isDemoMode && (
           <div className="surface-card border border-[var(--primary)]/55 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
