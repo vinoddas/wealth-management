@@ -16,6 +16,7 @@ interface AskSampatDrawerProps {
   open: boolean;
   workspaceName: string;
   onClose: () => void;
+  demoResponder?: (question: string) => { reply: string; model: string; toolsUsed: string[] };
 }
 
 const STARTER_PROMPTS = [
@@ -184,11 +185,14 @@ export const AskSampatDrawer: React.FC<AskSampatDrawerProps> = ({
   open,
   workspaceName,
   onClose,
+  demoResponder,
 }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
-  const [activeModel, setActiveModel] = useState('Gemini 3 Flash');
+  const [activeModel, setActiveModel] = useState(
+    demoResponder ? 'Interactive Demo' : 'Gemini 3 Flash'
+  );
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -219,6 +223,27 @@ export const AskSampatDrawer: React.FC<AskSampatDrawerProps> = ({
     setMessages(nextHistory);
     setInput('');
     setBusy(true);
+
+    if (demoResponder) {
+      await new Promise((resolve) => window.setTimeout(resolve, 320));
+      try {
+        const res = demoResponder(trimmed);
+        if (res.model) setActiveModel(formatModelLabel(res.model));
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `m_${Date.now()}`,
+            role: 'model',
+            text: res.reply,
+            model: res.model,
+            toolsUsed: res.toolsUsed,
+          },
+        ]);
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
 
     try {
       const headers = await getAuthHeaders();

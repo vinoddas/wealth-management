@@ -22,12 +22,16 @@ interface PlaidApiSetupCardProps {
   onPlaidConfigChanged?: () => Promise<void> | void;
   onGoToAccounts?: () => void;
   onStatusMessage?: (msg: string) => void;
+  demoMode?: boolean;
+  demoConfig?: PlaidConfigStatus;
 }
 
 export const PlaidApiSetupCard: React.FC<PlaidApiSetupCardProps> = ({
   onPlaidConfigChanged,
   onGoToAccounts,
   onStatusMessage,
+  demoMode = false,
+  demoConfig,
 }) => {
   const [config, setConfig] = useState<PlaidConfigStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -47,6 +51,11 @@ export const PlaidApiSetupCard: React.FC<PlaidApiSetupCardProps> = ({
   const [warning, setWarning] = useState<string | null>(null);
 
   const loadConfig = useCallback(async () => {
+    if (demoMode) {
+      setConfig((prev) => prev || demoConfig || null);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const headers = await getAuthHeaders();
@@ -64,7 +73,7 @@ export const PlaidApiSetupCard: React.FC<PlaidApiSetupCardProps> = ({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [demoMode, demoConfig]);
 
   useEffect(() => {
     loadConfig();
@@ -81,6 +90,13 @@ export const PlaidApiSetupCard: React.FC<PlaidApiSetupCardProps> = ({
     e.preventDefault();
     setError(null);
     setWarning(null);
+
+    if (demoMode) {
+      setWarning(
+        'Interactive Demo Mode: Plaid key verification is disabled here. Sign in and create your own workspace to connect live banks with your own Plaid keys.'
+      );
+      return;
+    }
 
     const trimmedClientId = clientId.trim();
     const trimmedSecret = secret.trim();
@@ -127,6 +143,11 @@ export const PlaidApiSetupCard: React.FC<PlaidApiSetupCardProps> = ({
   }
 
   async function handleRemoveKeys() {
+    if (demoMode) {
+      setConfirmRemove(false);
+      setWarning('Interactive Demo Mode: Sample Plaid configuration cannot be removed.');
+      return;
+    }
     setRemoving(true);
     setError(null);
     setWarning(null);

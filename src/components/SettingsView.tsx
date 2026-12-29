@@ -16,8 +16,10 @@ import {
 import { getAuthHeaders } from '../firebase';
 import { formatMonthLabel, getCurrentMonthKey, shiftMonthKey } from '../data/defaults';
 import type {
+  AlertSettings,
   MonthlySummaryEmailSections,
   MonthlySummarySettings,
+  PlaidConfigStatus,
   WorkspaceRole,
 } from '../types';
 import { AlertSettingsCard } from './AlertSettingsCard';
@@ -47,6 +49,10 @@ interface SettingsViewProps {
   onPlaidConfigChanged?: () => Promise<void> | void;
   onExportBackup: () => void;
   onStatusMessage?: (msg: string) => void;
+  demoMode?: boolean;
+  demoSummarySettings?: MonthlySummarySettings;
+  demoAlertSettings?: AlertSettings;
+  demoPlaidConfig?: PlaidConfigStatus;
 }
 
 function ordinalDay(day: number): string {
@@ -115,6 +121,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onPlaidConfigChanged,
   onExportBackup,
   onStatusMessage,
+  demoMode = false,
+  demoSummarySettings,
+  demoAlertSettings,
+  demoPlaidConfig,
 }) => {
   const [settings, setSettings] = useState<MonthlySummarySettings | null>(null);
   const [loading, setLoading] = useState(true);
@@ -138,6 +148,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const currentMonthKey = getCurrentMonthKey();
 
   const loadSettings = useCallback(async () => {
+    if (demoMode) {
+      setSettings((prev) => prev || demoSummarySettings || null);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const headers = await getAuthHeaders();
@@ -150,7 +165,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [demoMode, demoSummarySettings]);
 
   useEffect(() => {
     loadSettings();
@@ -164,6 +179,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     },
     successMsg: string
   ) {
+    if (demoMode) {
+      setSettings((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          ...(payload.myEnabled !== undefined ? { myEnabled: payload.myEnabled } : {}),
+          ...(payload.sendDayOfMonth !== undefined
+            ? { sendDayOfMonth: payload.sendDayOfMonth }
+            : {}),
+          mySections: payload.mySections
+            ? { ...prev.mySections, ...payload.mySections }
+            : prev.mySections,
+        };
+      });
+      const msg = `${successMsg} (Demo — stays in browser)`;
+      setFeedback({ kind: 'success', text: msg });
+      onStatusMessage?.(msg);
+      return;
+    }
     setSaving(true);
     setFeedback(null);
     try {
@@ -210,6 +244,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   }
 
   async function handleSendTestEmail() {
+    if (demoMode) {
+      const msg = `Demo Mode: Simulated sending ${formatMonthLabel(testMonthKey)} summary email (no real email sent).`;
+      setFeedback({ kind: 'success', text: msg });
+      onStatusMessage?.(msg);
+      return;
+    }
     setSendingTest(true);
     setFeedback(null);
     try {
@@ -271,6 +311,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           onPlaidConfigChanged={onPlaidConfigChanged}
           onGoToAccounts={onGoToAccounts}
           onStatusMessage={onStatusMessage}
+          demoMode={demoMode}
+          demoConfig={demoPlaidConfig}
         />
       )}
 
@@ -534,6 +576,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         onOpenAlertsModal={onOpenAlertsModal}
         onCheckAlertsNow={onCheckAlertsNow}
         onStatusMessage={onStatusMessage}
+        demoMode={demoMode}
+        demoSettings={demoAlertSettings}
       />
 
       {/* ================================================================= */}
@@ -544,6 +588,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           onPlaidConfigChanged={onPlaidConfigChanged}
           onGoToAccounts={onGoToAccounts}
           onStatusMessage={onStatusMessage}
+          demoMode={demoMode}
+          demoConfig={demoPlaidConfig}
         />
       )}
 

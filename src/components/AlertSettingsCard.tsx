@@ -10,6 +10,8 @@ interface AlertSettingsCardProps {
   onOpenAlertsModal: () => void;
   onCheckAlertsNow: () => Promise<void>;
   onStatusMessage?: (msg: string) => void;
+  demoMode?: boolean;
+  demoSettings?: AlertSettings;
 }
 
 interface RuleMeta {
@@ -82,6 +84,8 @@ export const AlertSettingsCard: React.FC<AlertSettingsCardProps> = ({
   onOpenAlertsModal,
   onCheckAlertsNow,
   onStatusMessage,
+  demoMode = false,
+  demoSettings,
 }) => {
   const [settings, setSettings] = useState<AlertSettings | null>(null);
   const [loading, setLoading] = useState(true);
@@ -92,6 +96,11 @@ export const AlertSettingsCard: React.FC<AlertSettingsCardProps> = ({
   );
 
   const loadSettings = useCallback(async () => {
+    if (demoMode) {
+      setSettings((prev) => prev || demoSettings || null);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const headers = await getAuthHeaders();
@@ -104,7 +113,7 @@ export const AlertSettingsCard: React.FC<AlertSettingsCardProps> = ({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [demoMode, demoSettings]);
 
   useEffect(() => {
     loadSettings();
@@ -118,6 +127,21 @@ export const AlertSettingsCard: React.FC<AlertSettingsCardProps> = ({
     },
     successMsg: string
   ) {
+    if (demoMode) {
+      setSettings((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          ...(patch.inAppEnabled !== undefined ? { inAppEnabled: patch.inAppEnabled } : {}),
+          ...(patch.emailEnabled !== undefined ? { emailEnabled: patch.emailEnabled } : {}),
+          rules: patch.rules ? ({ ...prev.rules, ...patch.rules } as AlertRulesConfig) : prev.rules,
+        };
+      });
+      const msg = `${successMsg} (Demo — stays in browser)`;
+      setFeedback({ kind: 'success', text: msg });
+      onStatusMessage?.(msg);
+      return;
+    }
     setSaving(true);
     setFeedback(null);
     try {
@@ -154,6 +178,12 @@ export const AlertSettingsCard: React.FC<AlertSettingsCardProps> = ({
   }
 
   async function handleSendTestAlertEmail() {
+    if (demoMode) {
+      const msg = 'Demo Mode: Simulated sending sample alert digest email (no real email sent).';
+      setFeedback({ kind: 'success', text: msg });
+      onStatusMessage?.(msg);
+      return;
+    }
     setSendingTest(true);
     setFeedback(null);
     try {

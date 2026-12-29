@@ -27,6 +27,9 @@ interface MonthlySummaryModalProps {
   onClose: () => void;
   onOpenSettings?: () => void;
   onStatusMessage?: (msg: string) => void;
+  demoMode?: boolean;
+  demoSettings?: MonthlySummarySettings;
+  onComputeDemoSummary?: (monthKey: string) => MonthlySummaryData;
 }
 
 function fmtSignedPct(val: number): string {
@@ -46,6 +49,9 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
   onClose,
   onOpenSettings,
   onStatusMessage,
+  demoMode = false,
+  demoSettings,
+  onComputeDemoSummary,
 }) => {
   const [tab, setTab] = useState<'preview' | 'settings'>(initialTab);
   const [monthKey, setMonthKey] = useState<string>(() => shiftMonthKey(getCurrentMonthKey(), -1));
@@ -62,6 +68,11 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
   const currentMonthKey = getCurrentMonthKey();
 
   const loadSettings = useCallback(async () => {
+    if (demoMode) {
+      setSettings((prev) => prev || demoSettings || null);
+      setLoadingSettings(false);
+      return;
+    }
     setLoadingSettings(true);
     try {
       const headers = await getAuthHeaders();
@@ -74,22 +85,34 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
     } finally {
       setLoadingSettings(false);
     }
-  }, []);
+  }, [demoMode, demoSettings]);
 
-  const loadSummary = useCallback(async (mk: string) => {
-    setLoadingSummary(true);
-    try {
-      const headers = await getAuthHeaders();
-      const resp = await fetch(`/api/summaries/monthly?month=${encodeURIComponent(mk)}`, { headers });
-      if (resp.ok) {
-        setSummary(await resp.json());
+  const loadSummary = useCallback(
+    async (mk: string) => {
+      if (demoMode) {
+        if (onComputeDemoSummary) {
+          setSummary(onComputeDemoSummary(mk));
+        }
+        setLoadingSummary(false);
+        return;
       }
-    } catch {
-      // Non-fatal
-    } finally {
-      setLoadingSummary(false);
-    }
-  }, []);
+      setLoadingSummary(true);
+      try {
+        const headers = await getAuthHeaders();
+        const resp = await fetch(`/api/summaries/monthly?month=${encodeURIComponent(mk)}`, {
+          headers,
+        });
+        if (resp.ok) {
+          setSummary(await resp.json());
+        }
+      } catch {
+        // Non-fatal
+      } finally {
+        setLoadingSummary(false);
+      }
+    },
+    [demoMode, onComputeDemoSummary]
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -100,6 +123,13 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
   }, [open, initialTab, loadSettings, loadSummary, monthKey]);
 
   async function handleToggleMyEmail(nextEnabled: boolean) {
+    if (demoMode) {
+      setSettings((prev) => (prev ? { ...prev, myEnabled: nextEnabled } : prev));
+      const msg = `Demo Mode: Monthly summary emails toggled ${nextEnabled ? 'ON' : 'OFF'} (local preview).`;
+      setFeedback({ kind: 'success', text: msg });
+      onStatusMessage?.(msg);
+      return;
+    }
     setSavingPref(true);
     setFeedback(null);
     try {
@@ -126,6 +156,13 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
   }
 
   async function handleChangeSendDay(nextDay: number) {
+    if (demoMode) {
+      setSettings((prev) => (prev ? { ...prev, sendDayOfMonth: nextDay } : prev));
+      const msg = `Demo Mode: Schedule updated to the ${ordinalDay(nextDay)} of each month.`;
+      setFeedback({ kind: 'success', text: msg });
+      onStatusMessage?.(msg);
+      return;
+    }
     setSavingPref(true);
     setFeedback(null);
     try {
@@ -150,6 +187,12 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
   }
 
   async function handleSendTestEmail() {
+    if (demoMode) {
+      const msg = `Demo Mode: Simulated sending ${formatMonthLabel(monthKey)} summary email (no real email sent).`;
+      setFeedback({ kind: 'success', text: msg });
+      onStatusMessage?.(msg);
+      return;
+    }
     setSendingTest(true);
     setFeedback(null);
     try {
