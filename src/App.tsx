@@ -1755,7 +1755,7 @@ export function App() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 min-w-0 p-4 sm:p-6 pb-20 max-w-6xl w-full mx-auto space-y-5">
+      <main className="flex-1 min-w-0 p-4 sm:p-6 pb-20 max-w-7xl w-full mx-auto space-y-5">
         {/* Shared Member Notice */}
         {!isOwner && (
           <div className="surface-card border rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-muted">

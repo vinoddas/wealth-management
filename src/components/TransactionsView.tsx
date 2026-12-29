@@ -688,10 +688,10 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
       {/* Ledger Table */}
       <div className="surface-card border rounded-2xl overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse min-w-[760px]">
+          <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-theme surface-bg text-xs text-muted">
-                <th className="py-2.5 pl-4 pr-2 w-8">
+                <th className="py-2.5 pl-3 pr-1.5 w-8">
                   <input
                     type="checkbox"
                     checked={allVisibleSelected}
@@ -699,13 +699,13 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                     className="cursor-pointer accent-[var(--primary)]"
                   />
                 </th>
-                <th className="py-2.5 px-2 font-medium">Date</th>
-                <th className="py-2.5 px-2 font-medium">Merchant</th>
-                <th className="py-2.5 px-2 font-medium">Account</th>
-                <th className="py-2.5 px-2 font-medium">Type</th>
-                <th className="py-2.5 px-2 font-medium">Category</th>
-                <th className="py-2.5 px-2 font-medium text-right">Amount</th>
-                <th className="py-2.5 pl-2 pr-4 font-medium text-right">Actions</th>
+                <th className="py-2.5 px-1.5 font-medium whitespace-nowrap">Date</th>
+                <th className="py-2.5 px-1.5 font-medium">Merchant</th>
+                <th className="py-2.5 px-1.5 font-medium whitespace-nowrap">Account</th>
+                <th className="py-2.5 px-1.5 font-medium whitespace-nowrap">Type</th>
+                <th className="py-2.5 px-1.5 font-medium whitespace-nowrap">Category</th>
+                <th className="py-2.5 px-1.5 font-medium text-right whitespace-nowrap">Amount</th>
+                <th className="py-2.5 pl-1.5 pr-3 font-medium text-right whitespace-nowrap">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border)] text-sm">
@@ -770,7 +770,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                             : 'hover:bg-[color-mix(in_srgb,var(--fg)_3%,transparent)] transition'
                         }
                       >
-                        <td className="py-2.5 pl-4 pr-2">
+                        <td className="py-2.5 pl-3 pr-1.5">
                           <input
                             type="checkbox"
                             checked={selectedIds.has(tx.id)}
@@ -778,9 +778,9 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                             className="cursor-pointer accent-[var(--primary)]"
                           />
                         </td>
-                        <td className="py-2.5 px-2 text-xs text-muted tabular-nums whitespace-nowrap">
+                        <td className="py-2.5 px-1.5 text-xs text-muted tabular-nums whitespace-nowrap">
                           {nestedRole ? (
-                            <span className="inline-flex items-center gap-1 pl-2">
+                            <span className="inline-flex items-center gap-1 pl-1">
                               <span className="text-[10px] opacity-60">↳</span>
                               {tx.date.slice(5)}
                             </span>
@@ -788,105 +788,114 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                             tx.date.slice(5)
                           )}
                         </td>
-                        <td className="py-2.5 px-2 max-w-[260px]">
-                          {isEditing ? (
-                            <div className="space-y-1">
-                              <input
-                                value={editMerchant}
-                                onChange={(e) => setEditMerchant(e.target.value)}
-                                className="input-theme w-full rounded px-2 py-0.5 text-xs"
-                                placeholder="Merchant name"
-                              />
-                              <div className="flex gap-1">
+                        <td className="py-2.5 px-1.5">
+                          <div className="min-w-0 max-w-[200px] lg:max-w-[230px] xl:max-w-[280px] overflow-hidden">
+                            {isEditing ? (
+                              <div className="space-y-1">
                                 <input
-                                  value={editNotes}
-                                  onChange={(e) => setEditNotes(e.target.value)}
-                                  className="input-theme flex-1 rounded px-2 py-0.5 text-xs"
-                                  placeholder="Add note..."
+                                  value={editMerchant}
+                                  onChange={(e) => setEditMerchant(e.target.value)}
+                                  className="input-theme w-full rounded px-2 py-0.5 text-xs"
+                                  placeholder="Merchant name"
                                 />
-                                <button
-                                  onClick={() => {
-                                    onUpdateTxMeta(tx, {
-                                      merchant: editMerchant.trim() || tx.merchant,
-                                      notes: editNotes,
-                                    });
-                                    setEditingTxId(null);
-                                  }}
-                                  className="px-2 py-0.5 rounded bg-[var(--primary)] text-[var(--primary-fg)] text-xs cursor-pointer"
-                                >
-                                  Save
-                                </button>
-                              </div>
-                            </div>
-                          ) : (
-                            <div
-                              onDoubleClick={() => {
-                                setEditingTxId(tx.id);
-                                setEditMerchant(tx.merchant);
-                                setEditNotes(tx.notes);
-                              }}
-                              title="Double-click to edit merchant & notes"
-                              className={`cursor-text ${nestedRole ? 'pl-3' : ''}`}
-                            >
-                              <div className="flex items-center gap-1.5">
-                                {nestedRole && (
-                                  <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded soft-muted shrink-0">
-                                    {nestedRole === 'outflow' ? 'From' : 'To'}
-                                  </span>
-                                )}
-                                <span className="font-medium truncate">{tx.merchant}</span>
-                                {tx.pending && (
-                                  <span className="text-xs px-1.5 py-0.5 rounded soft-muted shrink-0">
-                                    Pending
-                                  </span>
-                                )}
-                                {tx.isSplit && (
-                                  <span className="text-xs px-1.5 py-0.5 rounded soft-primary shrink-0">
-                                    Split
-                                  </span>
-                                )}
-                                {counterpartyAccName && (
-                                  <span
-                                    title={`Paired transfer with ${counterpartyAccName}`}
-                                    className="inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded soft-muted shrink-0"
-                                  >
-                                    <ArrowRightLeft className="w-2.5 h-2.5" />
-                                    {tx.amountCents < 0 ? 'To' : 'From'} {counterpartyAccName}
-                                  </span>
-                                )}
-                                {suggestedPair && canEdit && (
+                                <div className="flex gap-1">
+                                  <input
+                                    value={editNotes}
+                                    onChange={(e) => setEditNotes(e.target.value)}
+                                    className="input-theme flex-1 rounded px-2 py-0.5 text-xs"
+                                    placeholder="Add note..."
+                                  />
                                   <button
-                                    onClick={() => onPairTransfers([suggestedPair])}
-                                    title={`Matches opposite amount in ${suggestedPartnerAcc} on ${suggestedPartnerDate}. Click to pair both legs as Transfer.`}
-                                    className="inline-flex items-center gap-1 text-xs px-1.5 py-0.5 rounded soft-warning shrink-0 cursor-pointer hover:opacity-90"
+                                    onClick={() => {
+                                      onUpdateTxMeta(tx, {
+                                        merchant: editMerchant.trim() || tx.merchant,
+                                        notes: editNotes,
+                                      });
+                                      setEditingTxId(null);
+                                    }}
+                                    className="px-2 py-0.5 rounded bg-[var(--primary)] text-[var(--primary-fg)] text-xs cursor-pointer"
                                   >
-                                    <Sparkles className="w-3 h-3" />
-                                    Pair Transfer?
+                                    Save
                                   </button>
-                                )}
+                                </div>
                               </div>
-                              <div className="text-xs text-muted truncate">
-                                {tx.notes || tx.rawName}
+                            ) : (
+                              <div
+                                onDoubleClick={() => {
+                                  setEditingTxId(tx.id);
+                                  setEditMerchant(tx.merchant);
+                                  setEditNotes(tx.notes);
+                                }}
+                                title={`${tx.merchant}${tx.notes ? ` · ${tx.notes}` : ''} (Double-click to edit)`}
+                                className={`cursor-text ${nestedRole ? 'pl-2' : ''}`}
+                              >
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  {nestedRole && (
+                                    <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded soft-muted shrink-0">
+                                      {nestedRole === 'outflow' ? 'From' : 'To'}
+                                    </span>
+                                  )}
+                                  <span className="font-medium truncate">{tx.merchant}</span>
+                                  {tx.pending && (
+                                    <span className="text-xs px-1.5 py-0.5 rounded soft-muted shrink-0">
+                                      Pending
+                                    </span>
+                                  )}
+                                  {tx.isSplit && (
+                                    <span className="text-xs px-1.5 py-0.5 rounded soft-primary shrink-0">
+                                      Split
+                                    </span>
+                                  )}
+                                  {counterpartyAccName && (
+                                    <span
+                                      title={`Paired transfer with ${counterpartyAccName}`}
+                                      className="inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded soft-muted shrink-0 max-w-[110px] truncate"
+                                    >
+                                      <ArrowRightLeft className="w-2.5 h-2.5 shrink-0" />
+                                      <span className="truncate">
+                                        {tx.amountCents < 0 ? 'To' : 'From'} {counterpartyAccName}
+                                      </span>
+                                    </span>
+                                  )}
+                                  {suggestedPair && canEdit && (
+                                    <button
+                                      onClick={() => onPairTransfers([suggestedPair])}
+                                      title={`Matches opposite amount in ${suggestedPartnerAcc} on ${suggestedPartnerDate}. Click to pair both legs as Transfer.`}
+                                      className="inline-flex items-center gap-1 text-xs px-1.5 py-0.5 rounded soft-warning shrink-0 cursor-pointer hover:opacity-90"
+                                    >
+                                      <Sparkles className="w-3 h-3" />
+                                      Pair?
+                                    </button>
+                                  )}
+                                </div>
+                                <div className="text-xs text-muted truncate">
+                                  {tx.notes || tx.rawName}
+                                </div>
                               </div>
-                            </div>
-                          )}
+                            )}
+                          </div>
                         </td>
-                        <td className="py-2.5 px-2 text-xs text-muted whitespace-nowrap">
-                          {acc?.name || '—'}
+                        <td className="py-2.5 px-1.5 text-xs text-muted">
+                          <div
+                            className="max-w-[125px] truncate"
+                            title={acc?.name || '—'}
+                          >
+                            {acc?.name || '—'}
+                          </div>
                         </td>
-                        <td className="py-2.5 px-2">
+                        <td className="py-2.5 px-1.5">
                           <select
                             aria-label={`Type for ${tx.merchant}`}
                             value={tx.type}
                             onChange={(e) => onUpdateTxType(tx, e.target.value as TxType)}
-                            className={`rounded-full px-2.5 py-1 text-xs font-medium border-0 cursor-pointer ${typeBadge}`}
+                            className={`rounded-full px-2 py-1 text-xs font-medium border-0 cursor-pointer ${typeBadge}`}
                           >
                             <option value="expense">Expense</option>
                             <option value="income">Income</option>
                             <option value="transfer">Transfer</option>
                           </select>
                         </td>
-                        <td className="py-2.5 px-2">
+                        <td className="py-2.5 px-1.5">
                           <CategorySelect
                             ariaLabel={`Category for ${tx.merchant}`}
                             value={tx.categoryId}
@@ -895,20 +904,20 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                             canEdit={canEdit}
                             onOpenCategories={onOpenCategories}
                             onChange={(slug) => onUpdateTxCategory(tx, slug)}
-                            className={`input-theme rounded-lg px-2 py-1 text-xs cursor-pointer ${
+                            className={`input-theme rounded-lg px-2 py-1 text-xs cursor-pointer w-[136px] max-w-[136px] truncate ${
                               tx.categoryId === 'uncategorized' ? 'border-[var(--warning)]' : ''
                             }`}
                           />
                         </td>
                         <td
-                          className={`py-2.5 px-2 text-right font-semibold tabular-nums whitespace-nowrap ${amtColor}`}
+                          className={`py-2.5 px-1.5 text-right font-semibold tabular-nums whitespace-nowrap ${amtColor}`}
                         >
                           {tx.type === 'income'
                             ? formatSignedCents(Math.abs(tx.amountCents))
                             : formatCents(tx.amountCents)}
                         </td>
-                        <td className="py-2.5 pl-2 pr-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1.5">
+                        <td className="py-2.5 pl-1.5 pr-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
                             <button
                               onClick={() => openSplit(tx)}
                               title="Split transaction"
@@ -954,15 +963,11 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                   const bothSelected =
                     selectedIds.has(outflow.id) && selectedIds.has(inflow.id);
                   const bothReviewed = outflow.reviewed && inflow.reviewed;
-                  const dateLabel =
-                    outflow.date === inflow.date
-                      ? outflow.date.slice(5)
-                      : `${outflow.date.slice(5)} → ${inflow.date.slice(5)}`;
 
                   return (
                     <React.Fragment key={pair.pairKey}>
                       <tr className="hover:bg-[color-mix(in_srgb,var(--fg)_3%,transparent)] transition">
-                        <td className="py-2.5 pl-4 pr-2">
+                        <td className="py-2.5 pl-3 pr-1.5">
                           <input
                             type="checkbox"
                             checked={bothSelected}
@@ -973,63 +978,66 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                           />
                         </td>
                         <td
-                          className="py-2.5 px-2 text-xs text-muted tabular-nums whitespace-nowrap"
+                          className="py-2.5 px-1.5 text-xs text-muted tabular-nums whitespace-nowrap"
                           title={`Outflow ${outflow.date} · Inflow ${inflow.date}`}
                         >
-                          {dateLabel}
+                          <div>{outflow.date.slice(5)}</div>
+                          {inflow.date !== outflow.date && (
+                            <div className="text-[10px] opacity-75">→ {inflow.date.slice(5)}</div>
+                          )}
                         </td>
-                        <td className="py-2.5 px-2 max-w-[260px]">
-                          <button
-                            type="button"
-                            onClick={() => togglePairExpanded(pair.pairKey)}
-                            className="text-left w-full group cursor-pointer"
-                            title="Click to inspect or edit both legs of this transfer"
-                          >
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-muted group-hover:text-fg transition shrink-0">
-                                {isExpanded ? (
-                                  <ChevronDown className="w-3.5 h-3.5" />
-                                ) : (
-                                  <ChevronRight className="w-3.5 h-3.5" />
-                                )}
-                              </span>
-                              <ArrowRightLeft className="w-3.5 h-3.5 text-[var(--primary)] shrink-0" />
-                              <span className="font-medium text-fg truncate">
-                                {fromAcc}
-                              </span>
-                              <ArrowRight className="w-3 h-3 text-muted shrink-0" />
-                              <span className="font-medium text-fg truncate">
-                                {toAcc}
-                              </span>
-                            </div>
-                            <div className="text-xs text-muted truncate pl-5">
-                              {outflow.merchant === inflow.merchant
-                                ? outflow.merchant
-                                : `${outflow.merchant} ↔ ${inflow.merchant}`}
-                            </div>
-                          </button>
+                        <td className="py-2.5 px-1.5">
+                          <div className="min-w-0 max-w-[200px] lg:max-w-[230px] xl:max-w-[280px] overflow-hidden">
+                            <button
+                              type="button"
+                              onClick={() => togglePairExpanded(pair.pairKey)}
+                              className="text-left w-full group cursor-pointer"
+                              title={`${fromAcc} → ${toAcc} (Click to inspect or edit both legs)`}
+                            >
+                              <div className="flex items-center gap-1 min-w-0">
+                                <span className="text-muted group-hover:text-fg transition shrink-0">
+                                  {isExpanded ? (
+                                    <ChevronDown className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <ChevronRight className="w-3.5 h-3.5" />
+                                  )}
+                                </span>
+                                <ArrowRightLeft className="w-3.5 h-3.5 text-[var(--primary)] shrink-0" />
+                                <span className="font-medium text-fg truncate">
+                                  {fromAcc}
+                                </span>
+                                <ArrowRight className="w-3 h-3 text-muted shrink-0" />
+                                <span className="font-medium text-fg truncate">
+                                  {toAcc}
+                                </span>
+                              </div>
+                              <div className="text-xs text-muted truncate pl-5">
+                                {outflow.merchant === inflow.merchant
+                                  ? outflow.merchant
+                                  : `${outflow.merchant} ↔ ${inflow.merchant}`}
+                              </div>
+                            </button>
+                          </div>
                         </td>
-                        <td className="py-2.5 px-2 text-xs text-muted whitespace-nowrap">
-                          <span className="inline-flex items-center gap-1">
-                            <span className="px-1.5 py-0.5 rounded soft-muted text-[11px]">
-                              2 legs
-                            </span>
+                        <td className="py-2.5 px-1.5 text-xs text-muted whitespace-nowrap">
+                          <span className="px-1.5 py-0.5 rounded soft-muted text-[11px]">
+                            2 legs
                           </span>
                         </td>
-                        <td className="py-2.5 px-2">
+                        <td className="py-2.5 px-1.5">
                           <span
                             title={
                               pair.status === 'linked'
                                 ? 'Linked internal transfer (excluded from income & spending)'
                                 : 'Matched transfer pair (excluded from income & spending)'
                             }
-                            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium soft-muted"
+                            className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-xs font-medium soft-muted whitespace-nowrap"
                           >
                             <Link2 className="w-3 h-3" />
                             Transfer
                           </span>
                         </td>
-                        <td className="py-2.5 px-2">
+                        <td className="py-2.5 px-1.5">
                           <CategorySelect
                             ariaLabel={`Category for transfer ${fromAcc} to ${toAcc}`}
                             value={outflow.categoryId}
@@ -1043,14 +1051,14 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                                 reviewed: true,
                               })
                             }
-                            className="input-theme rounded-lg px-2 py-1 text-xs cursor-pointer"
+                            className="input-theme rounded-lg px-2 py-1 text-xs cursor-pointer w-[136px] max-w-[136px] truncate"
                           />
                         </td>
-                        <td className="py-2.5 px-2 text-right font-semibold tabular-nums whitespace-nowrap text-muted">
+                        <td className="py-2.5 px-1.5 text-right font-semibold tabular-nums whitespace-nowrap text-muted">
                           {formatCents(pair.amountCents)}
                         </td>
-                        <td className="py-2.5 pl-2 pr-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1.5">
+                        <td className="py-2.5 pl-1.5 pr-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
                             {bothReviewed ? (
                               <span title="Both legs reviewed" className="px-1.5 text-xs text-muted">
                                 ✓
