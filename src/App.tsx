@@ -19,7 +19,9 @@ import {
   RefreshCw,
   Settings,
   ShieldCheck,
+  Sparkles,
   Sun,
+  TrendingUp,
   Undo2,
   Users,
 } from 'lucide-react';
@@ -74,6 +76,7 @@ import {
 import { matchesRule, type RuleInput } from './data/ruleMatcher';
 import { pickTransferCategoryId, type TransferPairMatch } from './data/transferMatcher';
 import { OverviewView } from './components/OverviewView';
+import { CashFlowView } from './components/CashFlowView';
 import { TransactionsView, type QuickFilter } from './components/TransactionsView';
 import { BudgetsView } from './components/BudgetsView';
 import { AccountsView } from './components/AccountsView';
@@ -84,6 +87,7 @@ import { type OpenCategoriesOptions } from './components/CategorySelect';
 import { RulesModal, type RuleDraft } from './components/RulesModal';
 import { MonthlySummaryModal } from './components/MonthlySummaryModal';
 import { AlertsModal } from './components/AlertsModal';
+import { AskSampatDrawer } from './components/AskSampatDrawer';
 import { useEscapeKey } from './hooks/useEscapeKey';
 import { useUndoStack } from './hooks/useUndoStack';
 import type {
@@ -167,6 +171,7 @@ export function App() {
     tab: 'preview' | 'settings';
   }>({ open: false, tab: 'preview' });
   const [showAlertsModal, setShowAlertsModal] = useState(false);
+  const [showAssistantDrawer, setShowAssistantDrawer] = useState(false);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [unreadAlertCount, setUnreadAlertCount] = useState(0);
   const [checkingAlerts, setCheckingAlerts] = useState(false);
@@ -1589,6 +1594,7 @@ export function App() {
   // =========================================================================
   const navItems: { id: ActiveTab; label: string; icon: React.ReactNode; badge?: number }[] = [
     { id: 'overview', label: 'Overview', icon: <LayoutDashboard className="w-4 h-4" /> },
+    { id: 'cashflow', label: 'Cash Flow', icon: <TrendingUp className="w-4 h-4" /> },
     {
       id: 'transactions',
       label: 'Transactions',
@@ -1689,6 +1695,17 @@ export function App() {
 
         <div className="space-y-2 pt-4 border-t border-theme">
           <button
+            onClick={() => setShowAssistantDrawer(true)}
+            className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold brand-gradient hover:opacity-95 cursor-pointer transition shadow-sm"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Sparkles className="w-3.5 h-3.5" />
+              Ask Sampat AI
+            </span>
+            <span className="text-[10px] opacity-85 font-medium">Beta</span>
+          </button>
+
+          <button
             onClick={() => setSummaryModal({ open: true, tab: 'preview' })}
             className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium border border-theme surface-card hover:opacity-90 cursor-pointer"
           >
@@ -1761,6 +1778,14 @@ export function App() {
             </div>
           </div>
           <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => setShowAssistantDrawer(true)}
+              title="Ask Sampat AI"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg brand-gradient text-xs font-semibold cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>AI</span>
+            </button>
             <button
               onClick={() => setShowAlertsModal(true)}
               className="relative p-1.5 rounded-lg text-muted cursor-pointer"
@@ -2011,6 +2036,20 @@ export function App() {
               </div>
             );
           })()}
+
+        {activeTab === 'cashflow' && (
+          <CashFlowView
+            accounts={liveAccounts}
+            transactions={liveTransactions}
+            categories={categories}
+            monthKey={monthKey}
+            onDrillDownCategory={(slug, txType) => {
+              setCategoryFilter(slug);
+              setQuickFilter(txType || 'all');
+              setActiveTab('transactions');
+            }}
+          />
+        )}
 
         {activeTab === 'overview' && (
           <OverviewView
@@ -2548,6 +2587,13 @@ export function App() {
         onUpdateCategory={handleUpdateCategory}
         onDeleteCategory={handleDeleteCategory}
         onCategoryCreated={categoriesModal.onCreated}
+      />
+
+      {/* Ask Sampat AI Assistant Drawer (Owner + Shared Household Members) */}
+      <AskSampatDrawer
+        open={showAssistantDrawer}
+        workspaceName={workspaceCtx.workspaceName || 'Personal Wealth'}
+        onClose={() => setShowAssistantDrawer(false)}
       />
 
       {/* Owner Shared Access Modal */}

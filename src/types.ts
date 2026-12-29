@@ -293,4 +293,4 @@ export interface AlertItem {
   createdAt: string;
 }
 
-export type ActiveTab = 'overview' | 'transactions' | 'budgets' | 'accounts' | 'settings';
+export type ActiveTab = 'overview' | 'cashflow' | 'transactions' | 'budgets' | 'accounts' | 'settings';

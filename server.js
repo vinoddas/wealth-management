@@ -22,6 +22,7 @@ import {
   normalizeAlertsConfig,
   sendAlertDigestEmail,
 } from './alertsService.js';
+import { runSampatAssistant } from './assistantService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2848,6 +2849,41 @@ app.post('/api/cron/alerts', async (req, res) => {
   } catch (err) {
     console.error('Cron alerts failed:', err.message);
     res.status(500).json({ error: 'Daily alerts cron failed.' });
+  }
+});
+
+// Ask Sampat AI financial assistant (read-only; available to owner and shared household members)
+const assistantRateLimit = new Map(); // ownerId -> timestamps[]
+app.post('/api/assistant/chat', requireAuth, async (req, res) => {
+  try {
+    const ownerId = req.workspaceOwnerId;
+    const now = Date.now();
+    const recent = (assistantRateLimit.get(ownerId) || []).filter((ts) => now - ts < 3600_000);
+    if (recent.length >= 40) {
+      return res.status(429).json({
+        error: 'Hourly AI assistant limit reached (40 questions/hour). Please try again shortly.',
+      });
+    }
+    const { messages } = req.body || {};
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return res.status(400).json({ error: 'messages array is required.' });
+    }
+    recent.push(now);
+    assistantRateLimit.set(ownerId, recent);
+
+    const result = await runSampatAssistant({
+      adminDb,
+      projectId: firebaseConfig.projectId,
+      ownerId,
+      workspaceName: req.workspace?.workspaceName || 'Personal Wealth',
+      messages,
+    });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    console.error('Assistant chat error:', err.message);
+    res.status(500).json({
+      error: 'Ask Sampat ran into a temporary error. Please try again in a moment.',
+    });
   }
 });
 
