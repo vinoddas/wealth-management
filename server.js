@@ -530,120 +530,124 @@ async function runPlaidConnectionSync(
   }
   await accBatch.commit();
 
-  // 4. Upsert Transactions (preserving userModified edits, migrating pending -> posted, & deduping re-link overlap)
-  const existingTxSnap = await adminDb
-    .collection('transactions')
-    .where('ownerId', '==', ownerId)
-    .get();
-  const txByExternal = new Map();
-  const txByOverlapKey = new Map();
-  const dedupOverlapEnabled =
-    Boolean(replaceConnectionId) ||
-    (typeof conn.dedupOverlapUntil === 'string' && conn.dedupOverlapUntil > nowIso);
-
-  existingTxSnap.docs.forEach((d) => {
-    const data = d.data();
-    const ext = data.externalId;
-    if (ext) txByExternal.set(ext, d);
-    if (dedupOverlapEnabled && !data.isSplit) {
-      const oKey = `${data.accountId}|${data.date}|${data.amountCents}`;
-      const list = txByOverlapKey.get(oKey) || [];
-      list.push(d);
-      txByOverlapKey.set(oKey, list);
-    }
-  });
-  const claimedOverlapDocIds = new Set();
-
+  // 4. Upsert Transactions (skip full transactions read completely when Plaid returned 0 tx changes!)
   let addedCount = 0;
   let modifiedCount = 0;
   let removedCount = 0;
-  const alreadyDeletedIds = new Set();
+  let preloadedTxList = null;
 
-  for (const tx of [...added, ...modified]) {
-    let existing = txByExternal.get(tx.transaction_id);
-    const pendingMatch = tx.pending_transaction_id
-      ? txByExternal.get(tx.pending_transaction_id)
-      : null;
+  if (added.length > 0 || modified.length > 0 || removed.length > 0) {
+    const existingTxSnap = await adminDb
+      .collection('transactions')
+      .where('ownerId', '==', ownerId)
+      .get();
+    const txByExternal = new Map();
+    const txByOverlapKey = new Map();
+    const txById = new Map();
+    const dedupOverlapEnabled =
+      Boolean(replaceConnectionId) ||
+      (typeof conn.dedupOverlapUntil === 'string' && conn.dedupOverlapUntil > nowIso);
 
-    // Plaid convention: positive = outflow, negative = inflow -> normalize to Sampat convention (negative = outflow, positive = inflow)
-    const normalizedCents = -Math.round(Number(tx.amount || 0) * 100);
-    const dateStr = tx.date || tx.authorized_date || nowIso.slice(0, 10);
-    const monthKey = dateStr.slice(0, 7);
-    const rawName = (tx.name || tx.original_description || 'Bank Transaction').slice(0, 240);
-    const defaultMerchant = (tx.merchant_name || tx.name || 'Merchant').slice(0, 160);
-    const accountDocId = accountIdMap.get(tx.account_id) || `plaid_${tx.account_id}`;
-
-    // When upgrading a legacy connection to 24-month history, match overlapping transactions in place
-    // so new Plaid transaction_ids do not duplicate the last 90 days or wipe manual categories/notes
-    let overlapMatched = false;
-    if (!existing && !pendingMatch && dedupOverlapEnabled) {
-      const oKey = `${accountDocId}|${dateStr}|${normalizedCents}`;
-      const bucket = (txByOverlapKey.get(oKey) || []).filter(
-        (d) => !claimedOverlapDocIds.has(d.id) && !alreadyDeletedIds.has(d.id)
-      );
-      if (bucket.length > 0) {
-        const normRaw = normAccountText(rawName);
-        const normMerch = normAccountText(defaultMerchant);
-        const bestMatch =
-          bucket.find((d) => {
-            const dRaw = normAccountText(d.data().rawName);
-            const dMerch = normAccountText(d.data().merchant);
-            return (
-              (normRaw && dRaw && (dRaw === normRaw || dRaw.includes(normRaw) || normRaw.includes(dRaw))) ||
-              (normMerch && dMerch && (dMerch === normMerch || dMerch.includes(normMerch) || normMerch.includes(dMerch)))
-            );
-          }) || bucket[0];
-        existing = bestMatch;
-        claimedOverlapDocIds.add(bestMatch.id);
-        overlapMatched = true;
+    existingTxSnap.docs.forEach((d) => {
+      const data = d.data();
+      txById.set(d.id, { id: d.id, ref: d.ref, ...data });
+      const ext = data.externalId;
+      if (ext) txByExternal.set(ext, d);
+      if (dedupOverlapEnabled && !data.isSplit) {
+        const oKey = `${data.accountId}|${data.date}|${data.amountCents}`;
+        const list = txByOverlapKey.get(oKey) || [];
+        list.push(d);
+        txByOverlapKey.set(oKey, list);
       }
-    }
+    });
+    const claimedOverlapDocIds = new Set();
+    const alreadyDeletedIds = new Set();
+    const pendingOps = [];
 
-    // Determine category/type: preserve user edits (or any overlap-migrated categorization) first
-    const inherited =
-      existing?.data()?.userModified || overlapMatched
-        ? existing.data()
-        : pendingMatch?.data()?.userModified
-          ? pendingMatch.data()
-          : null;
+    for (const tx of [...added, ...modified]) {
+      let existing = txByExternal.get(tx.transaction_id);
+      const pendingMatch = tx.pending_transaction_id
+        ? txByExternal.get(tx.pending_transaction_id)
+        : null;
 
-    let categoryId;
-    let type;
-    let merchant = defaultMerchant;
-    let reviewed = false;
-    let userModified = false;
-    let notes = '';
+      // Plaid convention: positive = outflow, negative = inflow -> normalize to Sampat convention (negative = outflow, positive = inflow)
+      const normalizedCents = -Math.round(Number(tx.amount || 0) * 100);
+      const dateStr = tx.date || tx.authorized_date || nowIso.slice(0, 10);
+      const monthKey = dateStr.slice(0, 7);
+      const rawName = (tx.name || tx.original_description || 'Bank Transaction').slice(0, 240);
+      const defaultMerchant = (tx.merchant_name || tx.name || 'Merchant').slice(0, 160);
+      const accountDocId = accountIdMap.get(tx.account_id) || `plaid_${tx.account_id}`;
 
-    if (inherited) {
-      categoryId = inherited.categoryId;
-      type = inherited.type;
-      merchant = inherited.merchant;
-      reviewed = Boolean(inherited.reviewed);
-      userModified = Boolean(inherited.userModified);
-      notes = inherited.notes || '';
-    } else {
-      const matchedRule = findBestServerRule(rules, {
-        merchant: defaultMerchant,
-        rawName,
-        accountId: accountDocId,
-        amountCents: normalizedCents,
-      });
-      if (matchedRule) {
-        categoryId = matchedRule.setCategoryId;
-        type = matchedRule.setType;
+      // When upgrading a legacy connection to 24-month history, match overlapping transactions in place
+      // so new Plaid transaction_ids do not duplicate the last 90 days or wipe manual categories/notes
+      let overlapMatched = false;
+      if (!existing && !pendingMatch && dedupOverlapEnabled) {
+        const oKey = `${accountDocId}|${dateStr}|${normalizedCents}`;
+        const bucket = (txByOverlapKey.get(oKey) || []).filter(
+          (d) => !claimedOverlapDocIds.has(d.id) && !alreadyDeletedIds.has(d.id)
+        );
+        if (bucket.length > 0) {
+          const normRaw = normAccountText(rawName);
+          const normMerch = normAccountText(defaultMerchant);
+          const bestMatch =
+            bucket.find((d) => {
+              const dRaw = normAccountText(d.data().rawName);
+              const dMerch = normAccountText(d.data().merchant);
+              return (
+                (normRaw && dRaw && (dRaw === normRaw || dRaw.includes(normRaw) || normRaw.includes(dRaw))) ||
+                (normMerch && dMerch && (dMerch === normMerch || dMerch.includes(normMerch) || normMerch.includes(dMerch)))
+              );
+            }) || bucket[0];
+          existing = bestMatch;
+          claimedOverlapDocIds.add(bestMatch.id);
+          overlapMatched = true;
+        }
+      }
+
+      // Determine category/type: preserve user edits (or any overlap-migrated categorization) first
+      const inherited =
+        existing?.data()?.userModified || overlapMatched
+          ? existing.data()
+          : pendingMatch?.data()?.userModified
+            ? pendingMatch.data()
+            : null;
+
+      let categoryId;
+      let type;
+      let merchant = defaultMerchant;
+      let reviewed = false;
+      let userModified = false;
+      let notes = '';
+
+      if (inherited) {
+        categoryId = inherited.categoryId;
+        type = inherited.type;
+        merchant = inherited.merchant;
+        reviewed = Boolean(inherited.reviewed);
+        userModified = Boolean(inherited.userModified);
+        notes = inherited.notes || '';
       } else {
-        const mappedCat = mapPlaidCategory(tx.personal_finance_category);
-        categoryId = mappedCat.categoryId;
-        type = mappedCat.type;
+        const matchedRule = findBestServerRule(rules, {
+          merchant: defaultMerchant,
+          rawName,
+          accountId: accountDocId,
+          amountCents: normalizedCents,
+        });
+        if (matchedRule) {
+          categoryId = matchedRule.setCategoryId;
+          type = matchedRule.setType;
+        } else {
+          const mappedCat = mapPlaidCategory(tx.personal_finance_category);
+          categoryId = mappedCat.categoryId;
+          type = mappedCat.type;
+        }
       }
-    }
 
-    const docRef = existing
-      ? existing.ref
-      : adminDb.collection('transactions').doc(`plaid_${tx.transaction_id}`);
+      const docRef = existing
+        ? existing.ref
+        : adminDb.collection('transactions').doc(`plaid_${tx.transaction_id}`);
 
-    await docRef.set(
-      {
+      const txPayload = {
         ownerId,
         accountId: accountDocId,
         date: dateStr,
@@ -661,28 +665,47 @@ async function runPlaidConnectionSync(
         pendingTransactionId: tx.pending_transaction_id || '',
         notes,
         updatedAt: nowIso,
-      },
-      { merge: true }
-    );
+      };
+      pendingOps.push({ kind: 'set', ref: docRef, data: txPayload });
+      txById.set(docRef.id, {
+        ...(txById.get(docRef.id) || {}),
+        id: docRef.id,
+        ref: docRef,
+        ...txPayload,
+      });
 
-    // Delete superseded pending transaction immediately so pending + posted never duplicate
-    if (pendingMatch && pendingMatch.ref.id !== docRef.id && !alreadyDeletedIds.has(pendingMatch.ref.id)) {
-      await pendingMatch.ref.delete();
-      alreadyDeletedIds.add(pendingMatch.ref.id);
-      removedCount++;
+      // Delete superseded pending transaction immediately so pending + posted never duplicate
+      if (pendingMatch && pendingMatch.ref.id !== docRef.id && !alreadyDeletedIds.has(pendingMatch.ref.id)) {
+        pendingOps.push({ kind: 'delete', ref: pendingMatch.ref });
+        alreadyDeletedIds.add(pendingMatch.ref.id);
+        txById.delete(pendingMatch.ref.id);
+        removedCount++;
+      }
+
+      if (existing) modifiedCount++;
+      else addedCount++;
     }
 
-    if (existing) modifiedCount++;
-    else addedCount++;
-  }
-
-  for (const rem of removed) {
-    const existing = txByExternal.get(rem.transaction_id);
-    if (existing && !alreadyDeletedIds.has(existing.ref.id)) {
-      await existing.ref.delete();
-      alreadyDeletedIds.add(existing.ref.id);
-      removedCount++;
+    for (const rem of removed) {
+      const existing = txByExternal.get(rem.transaction_id);
+      if (existing && !alreadyDeletedIds.has(existing.ref.id)) {
+        pendingOps.push({ kind: 'delete', ref: existing.ref });
+        alreadyDeletedIds.add(existing.ref.id);
+        txById.delete(existing.ref.id);
+        removedCount++;
+      }
     }
+
+    for (let i = 0; i < pendingOps.length; i += 400) {
+      const batch = adminDb.batch();
+      for (const op of pendingOps.slice(i, i + 400)) {
+        if (op.kind === 'delete') batch.delete(op.ref);
+        else batch.set(op.ref, op.data, { merge: true });
+      }
+      await batch.commit();
+    }
+
+    preloadedTxList = Array.from(txById.values());
   }
 
   // 5. Save updated cursor & status
@@ -695,10 +718,10 @@ async function runPlaidConnectionSync(
     { merge: true }
   );
 
-  // 5b. Automatically pair high-confidence opposite-sign internal transfers across accounts
+  // 5b. Automatically pair high-confidence opposite-sign internal transfers across accounts (reusing in-memory tx list)
   let pairedCount = 0;
-  if (addedCount > 0 || modifiedCount > 0) {
-    pairedCount = await autoPairWorkspaceTransfers(ownerId).catch((err) => {
+  if (addedCount > 0 && preloadedTxList) {
+    pairedCount = await autoPairWorkspaceTransfers(ownerId, { preloadedTxList }).catch((err) => {
       console.warn('Auto-pair transfers warning:', err.message);
       return 0;
     });
@@ -745,13 +768,14 @@ function txHasTransferSignal(tx, counterpartyAccount) {
   return false;
 }
 
-async function autoPairWorkspaceTransfers(ownerId, maxDays = 5) {
-  const [accSnap, txSnap] = await Promise.all([
-    adminDb.collection('accounts').where('ownerId', '==', ownerId).get(),
-    adminDb.collection('transactions').where('ownerId', '==', ownerId).get(),
-  ]);
+async function autoPairWorkspaceTransfers(ownerId, { maxDays = 5, preloadedTxList = null } = {}) {
+  const accSnap = await adminDb.collection('accounts').where('ownerId', '==', ownerId).get();
   const accountMap = new Map(accSnap.docs.map((d) => [d.id, d.data()]));
-  const txList = txSnap.docs.map((d) => ({ id: d.id, ref: d.ref, ...d.data() }));
+  const txList = preloadedTxList
+    ? preloadedTxList
+    : (await adminDb.collection('transactions').where('ownerId', '==', ownerId).get()).docs.map(
+        (d) => ({ id: d.id, ref: d.ref, ...d.data() })
+      );
 
   // Respect already-linked 2-leg transfer pairs
   const byPairId = new Map();
@@ -951,7 +975,23 @@ function timingSafeSecretMatch(expected, provided) {
   return crypto.timingSafeEqual(a, b);
 }
 
-async function getPlatformAccessConfig() {
+let platformAccessCache = { value: null, expiresAt: 0 };
+
+function isQuotaExhaustedError(err) {
+  return Boolean(
+    err &&
+      (err.code === 8 ||
+        String(err.code || '').includes('RESOURCE_EXHAUSTED') ||
+        String(err.message || '').includes('RESOURCE_EXHAUSTED') ||
+        String(err.message || '').includes('Quota exceeded'))
+  );
+}
+
+async function getPlatformAccessConfig(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && platformAccessCache.value && now < platformAccessCache.expiresAt) {
+    return platformAccessCache.value;
+  }
   const doc = await adminDb.collection('platformConfig').doc('access').get();
   const data = doc.exists ? doc.data() || {} : {};
   // Default true so approved or new Google users can self-create their own isolated BYOK workspace
@@ -978,7 +1018,9 @@ async function getPlatformAccessConfig() {
     }
   }
 
-  return { allowSelfSignup, approvedOwnerEmails, revokedOwnerEmails };
+  const result = { allowSelfSignup, approvedOwnerEmails, revokedOwnerEmails };
+  platformAccessCache = { value: result, expiresAt: now + 60_000 };
+  return result;
 }
 
 async function verifyBearerToken(req) {
@@ -1080,11 +1122,16 @@ async function resolveWorkspaceForUser(decoded) {
 }
 
 async function requireAuth(req, res, next) {
+  let decoded;
   try {
-    const decoded = await verifyBearerToken(req);
-    if (!decoded) {
-      return res.status(401).json({ error: 'Missing Authorization Bearer token' });
-    }
+    decoded = await verifyBearerToken(req);
+  } catch (err) {
+    return res.status(401).json({ error: 'Invalid or expired Firebase ID token' });
+  }
+  if (!decoded) {
+    return res.status(401).json({ error: 'Missing Authorization Bearer token' });
+  }
+  try {
     const ws = await resolveWorkspaceForUser(decoded);
     if (!ws) {
       return res.status(403).json({ error: 'Account is not authorized for this workspace.' });
@@ -1096,7 +1143,15 @@ async function requireAuth(req, res, next) {
     req.workspace = ws;
     return next();
   } catch (err) {
-    return res.status(401).json({ error: 'Invalid or expired Firebase ID token' });
+    console.error('Workspace auth resolution error:', err.message);
+    if (isQuotaExhaustedError(err)) {
+      return res.status(503).json({
+        error: 'quota_exceeded',
+        message:
+          'Cloud Firestore reached its daily free-tier quota during bank syncing. Quota resets automatically at midnight Pacific Time.',
+      });
+    }
+    return res.status(500).json({ error: 'Temporary error loading workspace.' });
   }
 }
 
@@ -1128,11 +1183,16 @@ app.get('/api/health', (_req, res) => {
 
 // Resolve whether the signed-in Google account is authorized (owner, editor, viewer) or eligible to create a workspace
 app.get('/api/workspace/context', async (req, res) => {
+  let decoded;
   try {
-    const decoded = await verifyBearerToken(req);
-    if (!decoded) {
-      return res.status(401).json({ error: 'Missing Authorization Bearer token' });
-    }
+    decoded = await verifyBearerToken(req);
+  } catch (err) {
+    return res.status(401).json({ error: 'Invalid or expired Firebase ID token' });
+  }
+  if (!decoded) {
+    return res.status(401).json({ error: 'Missing Authorization Bearer token' });
+  }
+  try {
     const email = (decoded.email || '').trim().toLowerCase();
     const verified = decoded.email_verified === true;
     const ws = await resolveWorkspaceForUser(decoded);
@@ -1158,7 +1218,15 @@ app.get('/api/workspace/context', async (req, res) => {
       editorEmails: ws.editorEmails,
     });
   } catch (err) {
-    return res.status(401).json({ error: 'Invalid or expired Firebase ID token' });
+    console.error('Workspace context error:', err.message);
+    if (isQuotaExhaustedError(err)) {
+      return res.status(503).json({
+        error: 'quota_exceeded',
+        message:
+          'Cloud Firestore reached its daily free-tier quota during bank syncing. Quota resets automatically at midnight Pacific Time.',
+      });
+    }
+    return res.status(500).json({ error: 'Temporary error loading workspace.' });
   }
 });
 
@@ -1535,6 +1603,7 @@ app.put('/api/admin/approved-users', requireAuth, requirePlatformAdmin, async (r
       },
       { merge: true }
     );
+    platformAccessCache = { value: null, expiresAt: 0 };
 
     const payload = await buildApprovedUsersPayload();
     res.json({ ok: true, ...payload });
@@ -2029,6 +2098,9 @@ async function verifyPlaidWebhookJwt(plaid, ownerId, jwtToken, rawBody) {
   );
 }
 
+const lastWebhookSyncAt = new Map();
+const lastWebhookAlertCheckAt = new Map();
+
 // Plaid Webhook receiver (SYNC_UPDATES_AVAILABLE, HOLDINGS, NEW_ACCOUNTS_AVAILABLE, ITEM_LOGIN_REQUIRED)
 app.post('/api/plaid/webhook', async (req, res) => {
   try {
@@ -2070,17 +2142,23 @@ app.post('/api/plaid/webhook', async (req, res) => {
     }
 
     if (
-      (webhook_type === 'TRANSACTIONS' &&
-        (webhook_code === 'SYNC_UPDATES_AVAILABLE' ||
-          webhook_code === 'HISTORICAL_UPDATE' ||
-          webhook_code === 'INITIAL_UPDATE')) ||
+      (webhook_type === 'TRANSACTIONS' && webhook_code === 'SYNC_UPDATES_AVAILABLE') ||
       (webhook_type === 'HOLDINGS' && webhook_code === 'DEFAULT_UPDATE') ||
       (webhook_type === 'ITEM' && webhook_code === 'NEW_ACCOUNTS_AVAILABLE')
     ) {
-      await syncPlaidConnection(ownerId, connDoc);
-      await evaluateWorkspaceAlerts(adminDb, ownerId, {
-        fallbackOwnerEmail: PRIMARY_OWNER_EMAIL,
-      }).catch((err) => console.warn('Post-webhook alert check warning:', err.message));
+      const nowMs = Date.now();
+      const prevSyncMs = lastWebhookSyncAt.get(connDoc.id) || 0;
+      if (nowMs - prevSyncMs >= 20_000) {
+        lastWebhookSyncAt.set(connDoc.id, nowMs);
+        await syncPlaidConnection(ownerId, connDoc);
+        const prevAlertMs = lastWebhookAlertCheckAt.get(ownerId) || 0;
+        if (nowMs - prevAlertMs >= 5 * 60_000) {
+          lastWebhookAlertCheckAt.set(ownerId, nowMs);
+          await evaluateWorkspaceAlerts(adminDb, ownerId, {
+            fallbackOwnerEmail: PRIMARY_OWNER_EMAIL,
+          }).catch((err) => console.warn('Post-webhook alert check warning:', err.message));
+        }
+      }
     } else if (webhook_type === 'ITEM' && webhook_code === 'ERROR') {
       await connDoc.ref.set({ status: 'needs_reauth' }, { merge: true });
       const accSnap = await adminDb

@@ -141,6 +141,10 @@ export function App() {
   const [authReady, setAuthReady] = useState(false);
   const [workspaceCtx, setWorkspaceCtx] = useState<WorkspaceContext | null>(null);
   const [workspaceLoading, setWorkspaceLoading] = useState(false);
+  const [workspaceLoadError, setWorkspaceLoadError] = useState<{
+    quotaExceeded?: boolean;
+    message: string;
+  } | null>(null);
   const [creatingWorkspace, setCreatingWorkspace] = useState(false);
   const [newWorkspaceName, setNewWorkspaceName] = useState('');
   const [createWorkspaceError, setCreateWorkspaceError] = useState<string | null>(null);
@@ -260,6 +264,51 @@ export function App() {
     }
   }, []);
 
+  const loadWorkspaceContext = useCallback(async (u: User) => {
+    setWorkspaceLoading(true);
+    setWorkspaceLoadError(null);
+    try {
+      let token = await u.getIdToken();
+      let resp = await fetch('/api/workspace/context', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+      });
+      if (resp.status === 401) {
+        token = await u.getIdToken(true);
+        resp = await fetch('/api/workspace/context', {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+        });
+      }
+      if (resp.ok) {
+        const ctx: WorkspaceContext = await resp.json();
+        setWorkspaceCtx(ctx);
+        setWorkspaceLoadError(null);
+      } else {
+        const errBody = await resp.json().catch(() => ({}));
+        setWorkspaceCtx(null);
+        setWorkspaceLoadError({
+          quotaExceeded: resp.status === 503 && errBody?.error === 'quota_exceeded',
+          message:
+            errBody?.message ||
+            errBody?.error ||
+            'Unable to reach Sampat right now. Please try again in a moment.',
+        });
+      }
+    } catch {
+      setWorkspaceCtx(null);
+      setWorkspaceLoadError({
+        message: 'Network error while loading your workspace. Please retry.',
+      });
+    } finally {
+      setWorkspaceLoading(false);
+    }
+  }, []);
+
   // Auth lifecycle: verify Google Sign-In, then resolve workspace role (owner / editor / viewer / unauthorized)
   useEffect(() => {
     const unsubAuth = onAuthStateChanged(auth, async (u) => {
@@ -269,6 +318,7 @@ export function App() {
 
       if (!u) {
         setWorkspaceCtx(null);
+        setWorkspaceLoadError(null);
         setWorkspaceLoading(false);
         setLiveAccounts([]);
         setLiveTransactions([]);
@@ -282,25 +332,11 @@ export function App() {
         return;
       }
 
-      setWorkspaceLoading(true);
-      try {
-        const headers = await getAuthHeaders();
-        const resp = await fetch('/api/workspace/context', { headers });
-        if (resp.ok) {
-          const ctx: WorkspaceContext = await resp.json();
-          setWorkspaceCtx(ctx);
-        } else {
-          setWorkspaceCtx({ authorized: false, email: u.email || '' });
-        }
-      } catch {
-        setWorkspaceCtx({ authorized: false, email: u.email || '' });
-      } finally {
-        setWorkspaceLoading(false);
-      }
+      await loadWorkspaceContext(u);
     });
 
     return () => unsubAuth();
-  }, []);
+  }, [loadWorkspaceContext]);
 
   // Attach scoped Firestore listeners ONLY after workspace authorization resolves
   useEffect(() => {
@@ -1461,6 +1497,48 @@ export function App() {
                 type="button"
                 onClick={() => signOutUser()}
                 className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium border border-theme surface-bg text-muted hover:text-fg cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Sign out &amp; Switch Account
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (workspaceLoadError) {
+      return (
+        <div className="min-h-screen surface-bg text-fg flex items-center justify-center p-6">
+          <div className="surface-card border rounded-2xl w-full max-w-md p-7 shadow-2xl space-y-5 text-center">
+            <div className="w-11 h-11 rounded-xl soft-warning flex items-center justify-center mx-auto">
+              <RefreshCw className="w-5 h-5" />
+            </div>
+            <div className="space-y-1.5">
+              <h1 className="text-lg font-bold">
+                {workspaceLoadError.quotaExceeded
+                  ? 'Daily Free-Tier Database Quota Reached'
+                  : 'Temporary Connection Issue'}
+              </h1>
+              <p className="text-xs text-muted leading-relaxed">
+                Your account (<strong className="text-fg">{user.email}</strong>) still has full
+                access, and your data is safe.{' '}
+                {workspaceLoadError.message}
+              </p>
+            </div>
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => loadWorkspaceContext(user)}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold bg-[var(--primary)] text-[var(--primary-fg)] hover:opacity-90 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Retry Now
+              </button>
+              <button
+                type="button"
+                onClick={() => signOutUser()}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs font-medium border border-theme surface-bg text-muted hover:text-fg cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 Sign out &amp; Switch Account
