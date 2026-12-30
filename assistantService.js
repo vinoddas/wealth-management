@@ -609,6 +609,10 @@ function createWorkspaceTools({ accounts, transactions, categories, budgets, sna
           unrealizedGain: gain !== null ? fmtUsd(gain) : null,
           unrealizedGainPct:
             gain !== null && basis && basis > 0 ? `${((gain / basis) * 100).toFixed(1)}%` : null,
+          avgHoldingYears:
+            h.avgHoldingYears !== null && h.avgHoldingYears !== undefined
+              ? `${h.avgHoldingYears}${h.holdingPeriodCapped ? '+' : ''} yrs`
+              : null,
           weightPct: totalValueCents > 0 ? Number(((val / totalValueCents) * 100).toFixed(1)) : 0,
         };
       });

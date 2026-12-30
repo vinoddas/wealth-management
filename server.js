@@ -624,8 +624,112 @@ async function runPlaidConnectionSync(
           marketValueCents: valCents,
           costBasisCents,
           priceAsOf: h.institution_price_as_of || sec.close_price_as_of || null,
+          avgHoldingYears: null,
+          holdingPeriodCapped: false,
+          firstAcquiredDate: null,
           updatedAt: nowIso,
         });
+      }
+    }
+
+    // 3c. Compute weighted average holding duration (years) from 24-month Plaid /investments/transactions/get
+    if (aggregatedHoldings.size > 0 && typeof plaid.investmentsTransactionsGet === 'function') {
+      const endIso = nowIso.slice(0, 10);
+      const startDt = new Date(Date.now() - 730 * 86400000);
+      const startIso = startDt.toISOString().slice(0, 10);
+      const buysByHoldingDocId = new Map();
+      let invTxFetched = false;
+
+      try {
+        let offset = 0;
+        for (let page = 0; page < 4; page++) {
+          const invTxResp = await plaid.investmentsTransactionsGet({
+            access_token: accessToken,
+            start_date: startIso,
+            end_date: endIso,
+            options: { count: 500, offset },
+          });
+          invTxFetched = true;
+          const batchTxs = invTxResp.data.investment_transactions || [];
+          for (const itx of batchTxs) {
+            if (!itx?.account_id || !itx?.security_id || !itx?.date) continue;
+            const tType = String(itx.type || '').toLowerCase();
+            const tSub = String(itx.subtype || '').toLowerCase();
+            const qty = Number(itx.quantity || 0);
+            const isBuyLike =
+              tType === 'buy' ||
+              tSub === 'buy' ||
+              tSub === 'dividend reinvestment' ||
+              tSub === 'contribution' ||
+              (tType === 'transfer' && qty > 0);
+            if (!isBuyLike) continue;
+            const accDocId = accountIdMap.get(itx.account_id);
+            if (!accDocId) continue;
+            const safeSecId = String(itx.security_id).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+            const key = `${accDocId}_${safeSecId}`;
+            const list = buysByHoldingDocId.get(key) || [];
+            list.push({
+              date: itx.date,
+              qty: Math.abs(qty),
+              amount: Math.abs(Number(itx.amount || 0)),
+            });
+            buysByHoldingDocId.set(key, list);
+          }
+          offset += batchTxs.length;
+          if (offset >= Number(invTxResp.data.total_investment_transactions || 0) || batchTxs.length === 0) {
+            break;
+          }
+        }
+      } catch (err) {
+        const code = err.response?.data?.error_code;
+        if (!['NO_INVESTMENT_ACCOUNTS', 'PRODUCTS_NOT_SUPPORTED', 'ADDITIONAL_CONSENT_REQUIRED', 'INVALID_PRODUCT'].includes(code)) {
+          console.warn('Plaid investmentsTransactionsGet warning:', code || err.message);
+        }
+      }
+
+      if (invTxFetched) {
+        const nowMs = Date.now();
+        const yearMs = 365.25 * 86400000;
+        for (const [docId, payload] of aggregatedHoldings.entries()) {
+          if (payload.securityType === 'cash') continue;
+          const buys = buysByHoldingDocId.get(docId) || [];
+          if (buys.length === 0) {
+            // Held today with zero buys in the last 24 months => held 2+ years
+            payload.avgHoldingYears = 2.0;
+            payload.holdingPeriodCapped = true;
+            payload.firstAcquiredDate = null;
+            continue;
+          }
+          let earliest = buys[0].date;
+          let totalBuyQty = 0;
+          let weightedAgeSum = 0;
+          let weightSum = 0;
+          const useQtyWeights = buys.every((b) => b.qty > 0) && payload.quantity > 0;
+
+          for (const b of buys) {
+            if (b.date < earliest) earliest = b.date;
+            const parsedMs = Date.parse(`${b.date}T00:00:00Z`);
+            const ageYears = Number.isFinite(parsedMs) ? Math.max(0, (nowMs - parsedMs) / yearMs) : 0;
+            const w = useQtyWeights ? b.qty : Math.max(b.amount, 1);
+            totalBuyQty += b.qty;
+            weightedAgeSum += ageYears * w;
+            weightSum += w;
+          }
+
+          let capped = false;
+          if (useQtyWeights && payload.quantity > totalBuyQty * 1.05) {
+            // Remaining older shares predate the 24-month Plaid history window (>= 2.0 yrs)
+            const priorQty = Math.max(0, payload.quantity - totalBuyQty);
+            weightedAgeSum += 2.0 * priorQty;
+            weightSum += priorQty;
+            capped = true;
+          }
+
+          payload.avgHoldingYears =
+            weightSum > 0 ? Math.round((weightedAgeSum / weightSum) * 10) / 10 : null;
+          payload.holdingPeriodCapped = capped;
+          payload.firstAcquiredDate = earliest;
+        }
       }
     }
 

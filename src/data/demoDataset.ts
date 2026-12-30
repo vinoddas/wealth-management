@@ -1018,6 +1018,9 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       marketValueCents: 18680000,
       costBasisCents: null,
       priceAsOf: todayIso,
+      avgHoldingYears: 2.0,
+      holdingPeriodCapped: true,
+      firstAcquiredDate: null,
       updatedAt: nowIso,
     },
     {
@@ -1035,6 +1038,9 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       marketValueCents: 10150000,
       costBasisCents: 7920000,
       priceAsOf: todayIso,
+      avgHoldingYears: 1.7,
+      holdingPeriodCapped: true,
+      firstAcquiredDate: '2025-01-16',
       updatedAt: nowIso,
     },
     {
@@ -1052,6 +1058,9 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       marketValueCents: 5450000,
       costBasisCents: null,
       priceAsOf: todayIso,
+      avgHoldingYears: 2.0,
+      holdingPeriodCapped: true,
+      firstAcquiredDate: null,
       updatedAt: nowIso,
     },
     {
@@ -1069,6 +1078,9 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       marketValueCents: 4820000,
       costBasisCents: 3610000,
       priceAsOf: todayIso,
+      avgHoldingYears: 1.9,
+      holdingPeriodCapped: true,
+      firstAcquiredDate: '2025-02-04',
       updatedAt: nowIso,
     },
     {
@@ -1086,6 +1098,9 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       marketValueCents: 2930000,
       costBasisCents: 2540000,
       priceAsOf: todayIso,
+      avgHoldingYears: 1.4,
+      holdingPeriodCapped: false,
+      firstAcquiredDate: '2025-04-12',
       updatedAt: nowIso,
     },
     {
@@ -1103,6 +1118,9 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       marketValueCents: 2720000,
       costBasisCents: null,
       priceAsOf: todayIso,
+      avgHoldingYears: 2.0,
+      holdingPeriodCapped: true,
+      firstAcquiredDate: null,
       updatedAt: nowIso,
     },
     {
@@ -1120,6 +1138,9 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       marketValueCents: 1870000,
       costBasisCents: 1120000,
       priceAsOf: todayIso,
+      avgHoldingYears: 1.5,
+      holdingPeriodCapped: false,
+      firstAcquiredDate: '2025-03-19',
       updatedAt: nowIso,
     },
     {
@@ -1137,6 +1158,9 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       marketValueCents: 1600000,
       costBasisCents: 1230000,
       priceAsOf: todayIso,
+      avgHoldingYears: 1.1,
+      holdingPeriodCapped: false,
+      firstAcquiredDate: '2025-09-08',
       updatedAt: nowIso,
     },
     {
@@ -1154,6 +1178,9 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       marketValueCents: 1250000,
       costBasisCents: 980000,
       priceAsOf: todayIso,
+      avgHoldingYears: 1.8,
+      holdingPeriodCapped: false,
+      firstAcquiredDate: '2025-02-22',
       updatedAt: nowIso,
     },
     {
@@ -1171,6 +1198,9 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       marketValueCents: 1200000,
       costBasisCents: 1200000,
       priceAsOf: todayIso,
+      avgHoldingYears: null,
+      holdingPeriodCapped: false,
+      firstAcquiredDate: null,
       updatedAt: nowIso,
     },
     {
@@ -1188,6 +1218,9 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       marketValueCents: 740000,
       costBasisCents: 590000,
       priceAsOf: todayIso,
+      avgHoldingYears: 0.7,
+      holdingPeriodCapped: false,
+      firstAcquiredDate: '2026-04-14',
       updatedAt: nowIso,
     },
   ];

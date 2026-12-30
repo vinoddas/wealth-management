@@ -27,7 +27,7 @@ interface InvestmentsViewProps {
 }
 
 type RangeKey = '1M' | '3M' | '6M' | '1Y' | 'ALL' | `YEAR:${number}`;
-type SortKey = 'value' | 'gain' | 'ticker';
+type SortKey = 'value' | 'growth' | 'cost' | 'held' | 'ticker';
 
 const SECURITY_TYPE_META: Record<
   Holding['securityType'],
@@ -63,6 +63,17 @@ function fmtCompactK(cents: number): string {
   if (absDollars >= 1_000_000) return `${sign}$${(absDollars / 1_000_000).toFixed(2)}M`;
   if (absDollars >= 1_000) return `${sign}$${(absDollars / 1_000).toFixed(absDollars >= 100_000 ? 0 : 1)}k`;
   return `${sign}$${Math.round(absDollars)}`;
+}
+
+function formatHoldingDuration(years?: number | null, capped?: boolean): string {
+  if (years === null || years === undefined || !Number.isFinite(years)) return '—';
+  if (capped && years >= 1.95) return '2+ yrs';
+  if (years < 1) {
+    const mos = Math.max(1, Math.round(years * 12));
+    return `${mos} ${mos === 1 ? 'mo' : 'mos'}`;
+  }
+  const rounded = years.toFixed(1);
+  return `${rounded}${capped ? '+' : ''} yrs`;
 }
 
 export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
@@ -307,26 +318,75 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
 
     rows.sort((a, b) => {
       if (sortKey === 'ticker') return a.ticker.localeCompare(b.ticker);
-      if (sortKey === 'gain') {
-        const ga =
-          a.costBasisCents !== null && a.costBasisCents !== undefined
-            ? a.marketValueCents - a.costBasisCents
+      if (sortKey === 'cost') {
+        const ca = a.costBasisCents !== null && a.costBasisCents !== undefined ? a.costBasisCents : -1;
+        const cb = b.costBasisCents !== null && b.costBasisCents !== undefined ? b.costBasisCents : -1;
+        return cb - ca;
+      }
+      if (sortKey === 'growth') {
+        const pa =
+          a.costBasisCents && a.costBasisCents > 0
+            ? (a.marketValueCents - a.costBasisCents) / a.costBasisCents
             : -Infinity;
-        const gb =
-          b.costBasisCents !== null && b.costBasisCents !== undefined
-            ? b.marketValueCents - b.costBasisCents
+        const pb =
+          b.costBasisCents && b.costBasisCents > 0
+            ? (b.marketValueCents - b.costBasisCents) / b.costBasisCents
             : -Infinity;
-        return gb - ga;
+        return pb - pa;
+      }
+      if (sortKey === 'held') {
+        const ha =
+          a.avgHoldingYears !== null && a.avgHoldingYears !== undefined ? a.avgHoldingYears : -1;
+        const hb =
+          b.avgHoldingYears !== null && b.avgHoldingYears !== undefined ? b.avgHoldingYears : -1;
+        return hb - ha;
       }
       return b.marketValueCents - a.marketValueCents;
     });
     return rows;
   }, [holdings, searchQuery, accountFilter, typeFilter, sortKey, accountMap]);
 
-  const filteredHoldingsTotalCents = useMemo(
-    () => filteredHoldings.reduce((s, h) => s + h.marketValueCents, 0),
-    [filteredHoldings]
-  );
+  const filteredTotals = useMemo(() => {
+    let totalValueCents = 0;
+    let trackedCostCents = 0;
+    let trackedValueCents = 0;
+    let trackedCount = 0;
+    let weightedYearsSum = 0;
+    let weightedYearsDenom = 0;
+    let anyCapped = false;
+
+    for (const h of filteredHoldings) {
+      totalValueCents += h.marketValueCents;
+      if (h.costBasisCents !== null && h.costBasisCents !== undefined && h.costBasisCents > 0) {
+        trackedCostCents += h.costBasisCents;
+        trackedValueCents += h.marketValueCents;
+        trackedCount++;
+      }
+      if (h.avgHoldingYears !== null && h.avgHoldingYears !== undefined && h.marketValueCents > 0) {
+        weightedYearsSum += h.avgHoldingYears * h.marketValueCents;
+        weightedYearsDenom += h.marketValueCents;
+        if (h.holdingPeriodCapped) anyCapped = true;
+      }
+    }
+
+    const gainCents = trackedCount > 0 ? trackedValueCents - trackedCostCents : null;
+    const growthPct =
+      gainCents !== null && trackedCostCents > 0
+        ? Math.round((gainCents / trackedCostCents) * 1000) / 10
+        : null;
+    const avgHeldYears =
+      weightedYearsDenom > 0 ? Math.round((weightedYearsSum / weightedYearsDenom) * 10) / 10 : null;
+
+    return {
+      totalValueCents,
+      trackedCostCents: trackedCount > 0 ? trackedCostCents : null,
+      trackedCount,
+      gainCents,
+      growthPct,
+      avgHeldYears,
+      anyCapped,
+    };
+  }, [filteredHoldings]);
 
   // SVG Geometry for Portfolio Value Over Time
   const chartData = useMemo(() => {
@@ -1082,7 +1142,15 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
                 type="button"
                 onClick={() =>
                   setSortKey((prev) =>
-                    prev === 'value' ? 'gain' : prev === 'gain' ? 'ticker' : 'value'
+                    prev === 'value'
+                      ? 'growth'
+                      : prev === 'growth'
+                        ? 'cost'
+                        : prev === 'cost'
+                          ? 'held'
+                          : prev === 'held'
+                            ? 'ticker'
+                            : 'value'
                   )
                 }
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-theme surface-bg hover:border-[var(--primary)] cursor-pointer"
@@ -1091,10 +1159,14 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
                 <ArrowDownUp className="w-3.5 h-3.5 text-[var(--primary)]" />
                 Sort:{' '}
                 {sortKey === 'value'
-                  ? 'Value'
-                  : sortKey === 'gain'
-                    ? 'Gain'
-                    : 'Ticker'}
+                  ? 'Value Now'
+                  : sortKey === 'growth'
+                    ? '% Growth'
+                    : sortKey === 'cost'
+                      ? 'Amount Put In'
+                      : sortKey === 'held'
+                        ? 'Years Held'
+                        : 'Ticker'}
               </button>
             </div>
           )}
@@ -1127,11 +1199,24 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
                   <tr className="surface-bg border-b border-theme text-muted">
                     <th className="px-4 py-2.5 font-semibold">Ticker / Security</th>
                     <th className="px-3 py-2.5 font-semibold">Account</th>
-                    <th className="px-3 py-2.5 font-semibold">Type</th>
-                    <th className="px-3 py-2.5 font-semibold text-right">Shares</th>
-                    <th className="px-3 py-2.5 font-semibold text-right">Price</th>
-                    <th className="px-3 py-2.5 font-semibold text-right">Market Value</th>
-                    <th className="px-3 py-2.5 font-semibold text-right">Unrealized Gain</th>
+                    <th className="px-3 py-2.5 font-semibold text-right whitespace-nowrap">
+                      Shares / Price
+                    </th>
+                    <th className="px-3 py-2.5 font-semibold text-right whitespace-nowrap">
+                      Amount Put In
+                    </th>
+                    <th className="px-3 py-2.5 font-semibold text-right whitespace-nowrap">
+                      Value Now
+                    </th>
+                    <th className="px-3 py-2.5 font-semibold text-right whitespace-nowrap">
+                      % Growth
+                    </th>
+                    <th
+                      className="px-3 py-2.5 font-semibold text-right whitespace-nowrap"
+                      title="Share-weighted average holding duration from up to 24 months of Plaid investment history"
+                    >
+                      Held (Avg)
+                    </th>
                     <th className="px-4 py-2.5 font-semibold text-right">Weight</th>
                   </tr>
                 </thead>
@@ -1147,11 +1232,29 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
                       h.costBasisCents !== null &&
                       h.costBasisCents !== undefined &&
                       h.costBasisCents > 0;
-                    const gainCents = hasBasis ? h.marketValueCents - (h.costBasisCents as number) : null;
+                    const gainCents = hasBasis
+                      ? h.marketValueCents - (h.costBasisCents as number)
+                      : null;
                     const gainPct =
                       gainCents !== null && h.costBasisCents
                         ? Math.round((gainCents / h.costBasisCents) * 1000) / 10
                         : null;
+                    const heldLabel = formatHoldingDuration(
+                      h.avgHoldingYears,
+                      h.holdingPeriodCapped
+                    );
+                    const heldTooltip =
+                      h.avgHoldingYears === null || h.avgHoldingYears === undefined
+                        ? h.securityType === 'cash'
+                          ? 'Cash / money market position'
+                          : 'Click Refresh Holdings to compute holding duration from Plaid investment history'
+                        : h.holdingPeriodCapped
+                          ? h.firstAcquiredDate
+                            ? `Weighted avg across recent buys (earliest in 24-mo window: ${h.firstAcquiredDate}) plus older shares held 2+ years`
+                            : 'Held 2+ years (no purchases in Plaid’s 24-month investment transaction window)'
+                          : h.firstAcquiredDate
+                            ? `Share-weighted average holding period (earliest buy: ${h.firstAcquiredDate})`
+                            : 'Share-weighted average holding period';
 
                     return (
                       <tr
@@ -1159,52 +1262,83 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
                         className="hover:bg-[color-mix(in_srgb,var(--fg)_4%,transparent)] transition"
                       >
                         <td className="px-4 py-2.5">
-                          <div className="font-bold text-fg">{h.ticker}</div>
-                          <div className="text-muted truncate max-w-[220px]" title={h.name}>
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: typeMeta.color }}
+                              title={typeMeta.label}
+                            />
+                            <span className="font-bold text-fg">{h.ticker}</span>
+                            <span className="text-[10px] text-muted px-1.5 py-0.2 rounded-full surface-bg border border-theme">
+                              {typeMeta.shortLabel}
+                            </span>
+                          </div>
+                          <div className="text-muted truncate max-w-[200px] mt-0.5" title={h.name}>
                             {h.name}
                           </div>
                         </td>
-                        <td className="px-3 py-2.5 whitespace-nowrap text-fg">
+                        <td
+                          className="px-3 py-2.5 whitespace-nowrap text-fg max-w-[140px] truncate"
+                          title={acc?.name || 'Investment Account'}
+                        >
                           {acc?.name || 'Investment Account'}
                         </td>
-                        <td className="px-3 py-2.5 whitespace-nowrap">
-                          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full surface-bg border border-theme text-[11px]">
-                            <span
-                              className="w-1.5 h-1.5 rounded-full shrink-0"
-                              style={{ backgroundColor: typeMeta.color }}
-                            />
-                            {typeMeta.shortLabel}
-                          </span>
-                        </td>
-                        <td className="px-3 py-2.5 text-right tabular-nums text-fg">
-                          {h.quantity.toLocaleString('en-US', { maximumFractionDigits: 3 })}
-                        </td>
-                        <td className="px-3 py-2.5 text-right tabular-nums text-muted">
-                          {formatCents(h.priceCents, true)}
-                        </td>
-                        <td className="px-3 py-2.5 text-right font-semibold tabular-nums text-fg">
-                          {formatCents(h.marketValueCents, false)}
+                        <td className="px-3 py-2.5 text-right tabular-nums whitespace-nowrap">
+                          <div className="text-fg">
+                            {h.quantity.toLocaleString('en-US', { maximumFractionDigits: 3 })}
+                          </div>
+                          <div className="text-[11px] text-muted">
+                            @ {formatCents(h.priceCents, true)}
+                          </div>
                         </td>
                         <td className="px-3 py-2.5 text-right tabular-nums whitespace-nowrap">
-                          {gainCents !== null ? (
-                            <span
-                              className={`font-semibold ${
-                                gainCents >= 0 ? 'text-[var(--success)]' : 'text-[var(--error)]'
-                              }`}
-                            >
-                              {formatSignedCents(gainCents, false)}
-                              {gainPct !== null && (
-                                <span className="ml-1 font-normal">
-                                  ({gainPct >= 0 ? '+' : ''}
-                                  {gainPct}%)
-                                </span>
-                              )}
+                          {hasBasis ? (
+                            <span className="text-fg font-medium">
+                              {formatCents(h.costBasisCents as number, false)}
                             </span>
                           ) : (
-                            <span className="text-muted" title="Cost basis not reported by institution">
+                            <span
+                              className="text-muted"
+                              title="Cost basis not reported by institution"
+                            >
                               —
                             </span>
                           )}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-semibold tabular-nums text-fg whitespace-nowrap">
+                          {formatCents(h.marketValueCents, false)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right tabular-nums whitespace-nowrap">
+                          {gainCents !== null && gainPct !== null ? (
+                            <div>
+                              <div
+                                className={`font-semibold ${
+                                  gainCents >= 0 ? 'text-[var(--success)]' : 'text-[var(--error)]'
+                                }`}
+                              >
+                                {gainPct >= 0 ? '+' : ''}
+                                {gainPct}%
+                              </div>
+                              <div className="text-[11px] text-muted">
+                                {formatSignedCents(gainCents, false)}
+                              </div>
+                            </div>
+                          ) : (
+                            <span
+                              className="text-muted"
+                              title="Cost basis not reported by institution"
+                            >
+                              —
+                            </span>
+                          )}
+                        </td>
+                        <td
+                          className="px-3 py-2.5 text-right tabular-nums whitespace-nowrap text-fg"
+                          title={heldTooltip}
+                        >
+                          <span className={heldLabel === '—' ? 'text-muted' : 'font-medium'}>
+                            {heldLabel}
+                          </span>
                         </td>
                         <td className="px-4 py-2.5 text-right tabular-nums text-muted">
                           {weight.toFixed(1)}%
@@ -1213,17 +1347,81 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
                     );
                   })}
                 </tbody>
+                {filteredHoldings.length > 0 && (
+                  <tfoot>
+                    <tr className="surface-bg border-t-2 border-theme font-semibold text-xs tabular-nums">
+                      <td colSpan={3} className="px-4 py-2.5 text-fg">
+                        Total ({filteredHoldings.length}{' '}
+                        {filteredHoldings.length === 1 ? 'holding' : 'holdings'})
+                      </td>
+                      <td
+                        className="px-3 py-2.5 text-right text-fg whitespace-nowrap"
+                        title={
+                          filteredTotals.trackedCount < filteredHoldings.length
+                            ? `Sum of cost basis across ${filteredTotals.trackedCount} of ${filteredHoldings.length} holdings reporting cost basis`
+                            : 'Total amount put in (cost basis)'
+                        }
+                      >
+                        {filteredTotals.trackedCostCents !== null
+                          ? formatCents(filteredTotals.trackedCostCents, false)
+                          : '—'}
+                      </td>
+                      <td className="px-3 py-2.5 text-right text-fg whitespace-nowrap">
+                        {formatCents(filteredTotals.totalValueCents, false)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                        {filteredTotals.gainCents !== null && filteredTotals.growthPct !== null ? (
+                          <div>
+                            <div
+                              className={
+                                filteredTotals.gainCents >= 0
+                                  ? 'text-[var(--success)]'
+                                  : 'text-[var(--error)]'
+                              }
+                            >
+                              {filteredTotals.growthPct >= 0 ? '+' : ''}
+                              {filteredTotals.growthPct}%
+                            </div>
+                            <div className="text-[11px] font-normal text-muted">
+                              {formatSignedCents(filteredTotals.gainCents, false)}
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="text-muted">—</span>
+                        )}
+                      </td>
+                      <td
+                        className="px-3 py-2.5 text-right text-fg whitespace-nowrap"
+                        title="Value-weighted average holding duration across displayed holdings"
+                      >
+                        {formatHoldingDuration(
+                          filteredTotals.avgHeldYears,
+                          filteredTotals.anyCapped
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 text-right text-muted">
+                        {holdingsStats.totalMarketValueCents > 0
+                          ? `${(
+                              (filteredTotals.totalValueCents /
+                                holdingsStats.totalMarketValueCents) *
+                              100
+                            ).toFixed(1)}%`
+                          : '—'}
+                      </td>
+                    </tr>
+                  </tfoot>
+                )}
               </table>
             </div>
 
             <div className="px-4 py-2.5 surface-bg border-t border-theme text-xs text-muted flex flex-wrap items-center justify-between gap-2">
               <span>
-                Some 401(k) custodians omit cost basis via Plaid — Sampat shows “—” cleanly instead
-                of estimating.
+                Amount Put In &amp; % Growth use custodian cost basis (“—” when omitted by 401(k)
+                plans). Held (Avg) is share-weighted from up to 24 months of Plaid trade history
+                (“2+ yrs” for older positions).
               </span>
-              <span className="font-semibold text-fg tabular-nums">
-                Showing {filteredHoldings.length} of {holdings.length} holdings ·{' '}
-                {formatCents(filteredHoldingsTotalCents, false)}
+              <span className="font-semibold text-fg tabular-nums shrink-0">
+                Showing {filteredHoldings.length} of {holdings.length} holdings
               </span>
             </div>
           </>

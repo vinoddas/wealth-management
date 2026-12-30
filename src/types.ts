@@ -308,6 +308,9 @@ export interface Holding {
   marketValueCents: number;
   costBasisCents: number | null;
   priceAsOf?: string | null;
+  avgHoldingYears?: number | null;
+  holdingPeriodCapped?: boolean;
+  firstAcquiredDate?: string | null;
   updatedAt: string;
 }
 
