@@ -5,6 +5,7 @@ import {
   PieChart,
   RefreshCw,
   Search,
+  Star,
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
@@ -13,7 +14,7 @@ import {
   formatCents,
   formatSignedCents,
 } from '../data/defaults';
-import type { Account, Holding, NetWorthSnapshot, Transaction } from '../types';
+import type { Account, Holding, HoldingSource, NetWorthSnapshot, Transaction } from '../types';
 
 interface InvestmentsViewProps {
   accounts: Account[];
@@ -24,10 +25,12 @@ interface InvestmentsViewProps {
   syncing: boolean;
   onSyncAccounts?: () => Promise<void>;
   onGoToAccounts?: () => void;
+  onUpdateHoldingSource?: (holding: Holding, nextSource: HoldingSource) => Promise<void>;
 }
 
 type RangeKey = '1M' | '3M' | '6M' | '1Y' | 'ALL' | `YEAR:${number}`;
 type SortKey = 'value' | 'growth' | 'cost' | 'held' | 'ticker';
+type SourceFilter = 'all' | 'cash' | 'rsu';
 
 const SECURITY_TYPE_META: Record<
   Holding['securityType'],
@@ -85,6 +88,7 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
   syncing,
   onSyncAccounts,
   onGoToAccounts,
+  onUpdateHoldingSource,
 }) => {
   const [range, setRange] = useState<RangeKey>('1Y');
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -92,6 +96,7 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [accountFilter, setAccountFilter] = useState<string>('all');
   const [typeFilter, setTypeFilter] = useState<string>('all');
+  const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
   const [sortKey, setSortKey] = useState<SortKey>('value');
 
   const wealth = useMemo(() => computeWealthSummary(accounts), [accounts]);
@@ -302,10 +307,118 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
     return [];
   }, [holdings, holdingsStats.totalMarketValueCents, investmentAccounts, totalInvestmentsCents]);
 
+  // Wealth Origin breakdown: Cash Invested vs. Equity Grants (RSU) across all synced holdings
+  const wealthOrigin = useMemo(() => {
+    let cashValueCents = 0;
+    let cashBasisCents = 0;
+    let cashTrackedValueCents = 0;
+    let cashUntrackedValueCents = 0;
+    let cashCount = 0;
+
+    let rsuValueCents = 0;
+    let rsuBasisCents = 0;
+    let rsuTrackedValueCents = 0;
+    let rsuUntrackedValueCents = 0;
+    let rsuCount = 0;
+
+    for (const h of holdings) {
+      const src: HoldingSource = h.fundingSource === 'rsu' ? 'rsu' : 'cash';
+      const hasBasis =
+        h.costBasisCents !== null && h.costBasisCents !== undefined && h.costBasisCents > 0;
+      if (src === 'rsu') {
+        rsuValueCents += h.marketValueCents;
+        rsuCount++;
+        if (hasBasis) {
+          rsuBasisCents += h.costBasisCents as number;
+          rsuTrackedValueCents += h.marketValueCents;
+        } else {
+          rsuUntrackedValueCents += h.marketValueCents;
+        }
+      } else {
+        cashValueCents += h.marketValueCents;
+        cashCount++;
+        if (hasBasis) {
+          cashBasisCents += h.costBasisCents as number;
+          cashTrackedValueCents += h.marketValueCents;
+        } else {
+          cashUntrackedValueCents += h.marketValueCents;
+        }
+      }
+    }
+
+    const totalValueCents = cashValueCents + rsuValueCents;
+    const cashGainCents = cashBasisCents > 0 ? cashTrackedValueCents - cashBasisCents : null;
+    const cashGrowthPct =
+      cashGainCents !== null && cashBasisCents > 0
+        ? Math.round((cashGainCents / cashBasisCents) * 1000) / 10
+        : null;
+    const rsuGainCents = rsuBasisCents > 0 ? rsuTrackedValueCents - rsuBasisCents : null;
+    const rsuGrowthPct =
+      rsuGainCents !== null && rsuBasisCents > 0
+        ? Math.round((rsuGainCents / rsuBasisCents) * 1000) / 10
+        : null;
+    const totalTrackedGainCents = (cashGainCents || 0) + (rsuGainCents || 0);
+    const totalUntrackedCents = cashUntrackedValueCents + rsuUntrackedValueCents;
+
+    const segments = [
+      {
+        key: 'cash_basis',
+        label: 'Cash Put In (Out-of-Pocket)',
+        cents: Math.max(0, cashBasisCents),
+        color: '#22d3ee',
+      },
+      {
+        key: 'rsu_basis',
+        label: 'Equity Grants (Vest Value)',
+        cents: Math.max(0, rsuBasisCents),
+        color: '#a78bfa',
+      },
+      {
+        key: 'market_growth',
+        label: 'Market Growth (Tracked)',
+        cents: Math.max(0, totalTrackedGainCents),
+        color: '#34d399',
+      },
+      {
+        key: 'untracked',
+        label: 'Untracked Basis (e.g., 401k)',
+        cents: Math.max(0, totalUntrackedCents),
+        color: '#38bdf8',
+      },
+    ].filter((s) => s.cents > 0);
+
+    const segmentTotalCents = segments.reduce((s, x) => s + x.cents, 0) || 1;
+
+    return {
+      totalValueCents,
+      cashValueCents,
+      cashBasisCents,
+      cashUntrackedValueCents,
+      cashCount,
+      cashGainCents,
+      cashGrowthPct,
+      cashSharePct:
+        totalValueCents > 0 ? Math.round((cashValueCents / totalValueCents) * 1000) / 10 : 0,
+      rsuValueCents,
+      rsuBasisCents,
+      rsuUntrackedValueCents,
+      rsuCount,
+      rsuGainCents,
+      rsuGrowthPct,
+      rsuSharePct:
+        totalValueCents > 0 ? Math.round((rsuValueCents / totalValueCents) * 1000) / 10 : 0,
+      totalUntrackedCents,
+      segments,
+      segmentTotalCents,
+    };
+  }, [holdings]);
+
   // Filtered & sorted holdings table rows
   const filteredHoldings = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const rows = holdings.filter((h) => {
+      const src: HoldingSource = h.fundingSource === 'rsu' ? 'rsu' : 'cash';
+      if (sourceFilter !== 'all' && src !== sourceFilter) return false;
       if (accountFilter !== 'all' && h.accountId !== accountFilter) return false;
       if (typeFilter !== 'all' && h.securityType !== typeFilter) return false;
       if (q) {
@@ -344,7 +457,7 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
       return b.marketValueCents - a.marketValueCents;
     });
     return rows;
-  }, [holdings, searchQuery, accountFilter, typeFilter, sortKey, accountMap]);
+  }, [holdings, searchQuery, sourceFilter, accountFilter, typeFilter, sortKey, accountMap]);
 
   const filteredTotals = useMemo(() => {
     let totalValueCents = 0;
@@ -1087,26 +1200,241 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
         </div>
       </section>
 
-      {/* Row 4: Full Holdings Breakdown Table */}
+      {/* Row 4: Wealth Origin (Cash Invested vs. Equity Grants / RSU) */}
+      {holdings.length > 0 && (
+        <section className="surface-card border rounded-2xl p-4 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h3 className="text-base font-semibold">
+                Wealth Origin: Cash Invested vs. Equity Grants
+              </h3>
+              <p className="text-xs text-muted">
+                Separates out-of-pocket cash you invested from employer stock grants (RSUs) and
+                market growth — click any Source tag below to re-classify
+              </p>
+            </div>
+            <span className="px-2.5 py-1 rounded-full surface-bg border border-theme text-xs text-muted tabular-nums">
+              {wealthOrigin.totalUntrackedCents > 0
+                ? `${formatCents(wealthOrigin.totalUntrackedCents, false)} without custodian basis`
+                : '100% cost basis tracked'}
+            </span>
+          </div>
+
+          {/* Stacked Composition Bar */}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-muted">Synced Holdings Composition</span>
+              <span className="font-bold text-sm text-fg tabular-nums">
+                {formatCents(wealthOrigin.totalValueCents, false)}
+              </span>
+            </div>
+            <div className="w-full h-3 rounded-full surface-bg border border-theme overflow-hidden flex">
+              {wealthOrigin.segments.map((seg) => (
+                <div
+                  key={seg.key}
+                  style={{
+                    width: `${(seg.cents / wealthOrigin.segmentTotalCents) * 100}%`,
+                    backgroundColor: seg.color,
+                  }}
+                  title={`${seg.label}: ${formatCents(seg.cents, false)}`}
+                />
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs tabular-nums">
+              {wealthOrigin.segments.map((seg) => {
+                const pct = ((seg.cents / wealthOrigin.segmentTotalCents) * 100).toFixed(1);
+                return (
+                  <span key={seg.key} className="inline-flex items-center gap-1.5">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full shrink-0"
+                      style={{ backgroundColor: seg.color }}
+                    />
+                    <span className="text-muted">{seg.label}:</span>
+                    <strong className="text-fg">{formatCents(seg.cents, false)}</strong>
+                    <span className="text-muted">({pct}%)</span>
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Side-by-Side Comparison Cards */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 pt-1">
+            {/* Cash Invested */}
+            <div className="rounded-xl surface-bg border border-theme p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span
+                    className="w-2.5 h-2.5 rounded-full shrink-0"
+                    style={{ backgroundColor: '#22d3ee' }}
+                  />
+                  <span className="text-sm font-semibold text-fg">Cash Invested</span>
+                </div>
+                <span className="text-xs font-semibold px-2 py-0.5 rounded-full surface-card border border-theme tabular-nums">
+                  {wealthOrigin.cashSharePct.toFixed(1)}% of holdings
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-2 pt-1 text-xs tabular-nums">
+                <div>
+                  <div className="text-muted">Cash Put In</div>
+                  <div className="text-sm font-bold text-fg mt-0.5">
+                    {wealthOrigin.cashBasisCents > 0
+                      ? formatCents(wealthOrigin.cashBasisCents, false)
+                      : '—'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-muted">Value Now</div>
+                  <div className="text-sm font-bold text-fg mt-0.5">
+                    {formatCents(wealthOrigin.cashValueCents, false)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-muted">Market Gain</div>
+                  <div className="text-sm font-bold mt-0.5">
+                    {wealthOrigin.cashGainCents !== null ? (
+                      <span
+                        className={
+                          wealthOrigin.cashGainCents >= 0
+                            ? 'text-[var(--success)]'
+                            : 'text-[var(--error)]'
+                        }
+                      >
+                        {formatSignedCents(wealthOrigin.cashGainCents, false)}
+                        {wealthOrigin.cashGrowthPct !== null && (
+                          <span className="text-[11px] font-medium ml-1">
+                            ({wealthOrigin.cashGrowthPct >= 0 ? '+' : ''}
+                            {wealthOrigin.cashGrowthPct}%)
+                          </span>
+                        )}
+                      </span>
+                    ) : (
+                      <span className="text-muted">—</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <div className="text-xs text-muted pt-2 border-t border-theme">
+                {wealthOrigin.cashCount}{' '}
+                {wealthOrigin.cashCount === 1 ? 'holding' : 'holdings'} funded from personal cash /
+                paycheck contributions
+                {wealthOrigin.cashUntrackedValueCents > 0
+                  ? ` · includes ${formatCents(wealthOrigin.cashUntrackedValueCents, false)} without basis`
+                  : ''}
+              </div>
+            </div>
+
+            {/* Equity Grants (RSU) */}
+            <div className="rounded-xl surface-bg border border-theme p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span
+                    className="w-2.5 h-2.5 rounded-full shrink-0"
+                    style={{ backgroundColor: '#a78bfa' }}
+                  />
+                  <span className="text-sm font-semibold text-fg">Equity Grants (RSU)</span>
+                </div>
+                <span className="text-xs font-semibold px-2 py-0.5 rounded-full surface-card border border-theme tabular-nums">
+                  {wealthOrigin.rsuSharePct.toFixed(1)}% of holdings
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-2 pt-1 text-xs tabular-nums">
+                <div>
+                  <div className="text-muted">Vest-Date Value</div>
+                  <div className="text-sm font-bold text-fg mt-0.5">
+                    {wealthOrigin.rsuBasisCents > 0
+                      ? formatCents(wealthOrigin.rsuBasisCents, false)
+                      : '—'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-muted">Value Now</div>
+                  <div className="text-sm font-bold text-fg mt-0.5">
+                    {formatCents(wealthOrigin.rsuValueCents, false)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-muted">Post-Vest Gain</div>
+                  <div className="text-sm font-bold mt-0.5">
+                    {wealthOrigin.rsuGainCents !== null ? (
+                      <span
+                        className={
+                          wealthOrigin.rsuGainCents >= 0
+                            ? 'text-[var(--success)]'
+                            : 'text-[var(--error)]'
+                        }
+                      >
+                        {formatSignedCents(wealthOrigin.rsuGainCents, false)}
+                        {wealthOrigin.rsuGrowthPct !== null && (
+                          <span className="text-[11px] font-medium ml-1">
+                            ({wealthOrigin.rsuGrowthPct >= 0 ? '+' : ''}
+                            {wealthOrigin.rsuGrowthPct}%)
+                          </span>
+                        )}
+                      </span>
+                    ) : (
+                      <span className="text-muted">—</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <div className="text-xs text-muted pt-2 border-t border-theme">
+                {wealthOrigin.rsuCount > 0
+                  ? `${wealthOrigin.rsuCount} ${
+                      wealthOrigin.rsuCount === 1 ? 'holding' : 'holdings'
+                    } from employer stock grants · $0 out-of-pocket cash`
+                  : 'No holdings tagged as RSU Grant yet — click any Source pill in the table below to tag company stock.'}
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Row 5: Full Holdings Breakdown Table */}
       <section className="surface-card border rounded-2xl overflow-hidden">
-        <div className="p-4 border-b border-theme flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="p-4 border-b border-theme flex flex-col xl:flex-row xl:items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold">Holdings Breakdown</h3>
             <p className="text-xs text-muted">
-              Individual ETFs, mutual funds, stocks, bonds, and cash positions synced via Plaid
+              Tag any position as <strong>Cash Invested</strong> or <strong>RSU Grant</strong> in 1
+              click — tags are preserved across bank syncs
             </p>
           </div>
 
           {holdings.length > 0 && (
             <div className="flex flex-wrap items-center gap-2 text-xs">
+              {/* Source Filter Pills */}
+              <div className="inline-flex p-0.5 rounded-lg surface-bg border border-theme">
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: 'cash', label: 'Cash Invested' },
+                    { id: 'rsu', label: 'RSU / Grants' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setSourceFilter(opt.id)}
+                    className={`px-2.5 py-1 rounded-md cursor-pointer transition ${
+                      sourceFilter === opt.id
+                        ? 'bg-[var(--primary)] text-[var(--primary-fg)] font-semibold'
+                        : 'text-muted hover:text-fg font-medium'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search ticker or name..."
-                  className="input-theme rounded-lg pl-8 pr-3 py-1.5 text-xs w-44"
+                  placeholder="Search ticker..."
+                  className="input-theme rounded-lg pl-8 pr-3 py-1.5 text-xs w-36"
                 />
               </div>
 
@@ -1163,7 +1491,7 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
                   : sortKey === 'growth'
                     ? '% Growth'
                     : sortKey === 'cost'
-                      ? 'Amount Put In'
+                      ? 'Cost Basis'
                       : sortKey === 'held'
                         ? 'Years Held'
                         : 'Ticker'}
@@ -1198,12 +1526,16 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
                 <thead>
                   <tr className="surface-bg border-b border-theme text-muted">
                     <th className="px-4 py-2.5 font-semibold">Ticker / Security</th>
+                    <th className="px-3 py-2.5 font-semibold whitespace-nowrap">Source Tag</th>
                     <th className="px-3 py-2.5 font-semibold">Account</th>
                     <th className="px-3 py-2.5 font-semibold text-right whitespace-nowrap">
                       Shares / Price
                     </th>
-                    <th className="px-3 py-2.5 font-semibold text-right whitespace-nowrap">
-                      Amount Put In
+                    <th
+                      className="px-3 py-2.5 font-semibold text-right whitespace-nowrap"
+                      title="Purchase cost for Cash Invested, or vest-date fair market value for RSU / Equity Grants"
+                    >
+                      Cost Basis
                     </th>
                     <th className="px-3 py-2.5 font-semibold text-right whitespace-nowrap">
                       Value Now
@@ -1224,6 +1556,7 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
                   {filteredHoldings.map((h) => {
                     const acc = accountMap.get(h.accountId);
                     const typeMeta = SECURITY_TYPE_META[h.securityType] || SECURITY_TYPE_META.other;
+                    const isRsu = h.fundingSource === 'rsu';
                     const weight =
                       holdingsStats.totalMarketValueCents > 0
                         ? (h.marketValueCents / holdingsStats.totalMarketValueCents) * 100
@@ -1273,12 +1606,44 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
                               {typeMeta.shortLabel}
                             </span>
                           </div>
-                          <div className="text-muted truncate max-w-[200px] mt-0.5" title={h.name}>
+                          <div className="text-muted truncate max-w-[190px] mt-0.5" title={h.name}>
                             {h.name}
                           </div>
                         </td>
+                        <td className="px-3 py-2.5 whitespace-nowrap">
+                          {canEdit && onUpdateHoldingSource ? (
+                            <button
+                              type="button"
+                              onClick={() => onUpdateHoldingSource(h, isRsu ? 'cash' : 'rsu')}
+                              title={
+                                isRsu
+                                  ? 'Tagged as RSU / Equity Grant — click to switch to Cash Invested'
+                                  : 'Tagged as Cash Invested — click to tag as RSU / Equity Grant'
+                              }
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] transition cursor-pointer border ${
+                                isRsu
+                                  ? 'font-semibold border-[#a78bfa]/60 text-[#a78bfa] bg-[#a78bfa]/15 hover:bg-[#a78bfa]/25'
+                                  : 'font-medium surface-bg border-theme text-muted hover:text-fg hover:border-[var(--primary)]'
+                              }`}
+                            >
+                              {isRsu && <Star className="w-3 h-3 fill-current shrink-0" />}
+                              {isRsu ? 'RSU Grant' : 'Cash Invested'}
+                            </button>
+                          ) : (
+                            <span
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] border ${
+                                isRsu
+                                  ? 'font-semibold border-[#a78bfa]/60 text-[#a78bfa] bg-[#a78bfa]/15'
+                                  : 'font-medium surface-bg border-theme text-muted'
+                              }`}
+                            >
+                              {isRsu && <Star className="w-3 h-3 fill-current shrink-0" />}
+                              {isRsu ? 'RSU Grant' : 'Cash Invested'}
+                            </span>
+                          )}
+                        </td>
                         <td
-                          className="px-3 py-2.5 whitespace-nowrap text-fg max-w-[140px] truncate"
+                          className="px-3 py-2.5 whitespace-nowrap text-fg max-w-[135px] truncate"
                           title={acc?.name || 'Investment Account'}
                         >
                           {acc?.name || 'Investment Account'}
@@ -1293,9 +1658,14 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
                         </td>
                         <td className="px-3 py-2.5 text-right tabular-nums whitespace-nowrap">
                           {hasBasis ? (
-                            <span className="text-fg font-medium">
-                              {formatCents(h.costBasisCents as number, false)}
-                            </span>
+                            <div>
+                              <div className="text-fg font-medium">
+                                {formatCents(h.costBasisCents as number, false)}
+                              </div>
+                              <div className="text-[10px] text-muted">
+                                {isRsu ? 'vest value' : 'paid'}
+                              </div>
+                            </div>
                           ) : (
                             <span
                               className="text-muted"
@@ -1350,7 +1720,7 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
                 {filteredHoldings.length > 0 && (
                   <tfoot>
                     <tr className="surface-bg border-t-2 border-theme font-semibold text-xs tabular-nums">
-                      <td colSpan={3} className="px-4 py-2.5 text-fg">
+                      <td colSpan={4} className="px-4 py-2.5 text-fg">
                         Total ({filteredHoldings.length}{' '}
                         {filteredHoldings.length === 1 ? 'holding' : 'holdings'})
                       </td>
@@ -1359,7 +1729,7 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
                         title={
                           filteredTotals.trackedCount < filteredHoldings.length
                             ? `Sum of cost basis across ${filteredTotals.trackedCount} of ${filteredHoldings.length} holdings reporting cost basis`
-                            : 'Total amount put in (cost basis)'
+                            : 'Total cost basis'
                         }
                       >
                         {filteredTotals.trackedCostCents !== null
@@ -1416,9 +1786,9 @@ export const InvestmentsView: React.FC<InvestmentsViewProps> = ({
 
             <div className="px-4 py-2.5 surface-bg border-t border-theme text-xs text-muted flex flex-wrap items-center justify-between gap-2">
               <span>
-                Amount Put In &amp; % Growth use custodian cost basis (“—” when omitted by 401(k)
-                plans). Held (Avg) is share-weighted from up to 24 months of Plaid trade history
-                (“2+ yrs” for older positions).
+                <strong>Cost Basis</strong> shows purchase cost (Cash Invested) or vest-date value
+                (RSU Grant); “—” when omitted by 401(k) plans. Held (Avg) is share-weighted from up
+                to 24 months of Plaid trade history (“2+ yrs” for older positions).
               </span>
               <span className="font-semibold text-fg tabular-nums shrink-0">
                 Showing {filteredHoldings.length} of {holdings.length} holdings

@@ -84,6 +84,7 @@ import {
   unpairTransferPair,
   updateAccountBalance,
   updateCategory,
+  updateHoldingFundingSource,
   updateTransaction,
 } from './services/financeStore';
 import { findBestMatchingRule, matchesRule, resolveRuleMatchType, type RuleInput } from './data/ruleMatcher';
@@ -116,6 +117,7 @@ import type {
   CategorizationRule,
   Category,
   Holding,
+  HoldingSource,
   MonthlyBudget,
   NetWorthSnapshot,
   PlaidStatusResponse,
@@ -844,6 +846,37 @@ export function App() {
           } to Uncategorized.`
         : `Deleted category "${category.name}".`
     );
+  }
+
+  async function handleUpdateHoldingSource(holding: Holding, nextSource: HoldingSource) {
+    const ownerUid = requireEditAccess();
+    if (!ownerUid) return;
+    const prevSource: HoldingSource = holding.fundingSource === 'rsu' ? 'rsu' : 'cash';
+    if (prevSource === nextSource) return;
+
+    const applySource = async (src: HoldingSource) => {
+      if (isDemoMode) {
+        const nowIso = new Date().toISOString();
+        setLiveHoldings((prev) =>
+          prev.map((h) => (h.id === holding.id ? { ...h, fundingSource: src, updatedAt: nowIso } : h))
+        );
+      } else {
+        await updateHoldingFundingSource(holding.id, src);
+      }
+    };
+
+    const labelFor = (src: HoldingSource) => (src === 'rsu' ? 'RSU Grant' : 'Cash Invested');
+    await applySource(nextSource);
+    undoStack.push({
+      label: `Tag "${holding.ticker}" as ${labelFor(nextSource)}`,
+      undo: async () => {
+        await applySource(prevSource);
+      },
+      redo: async () => {
+        await applySource(nextSource);
+      },
+    });
+    flashStatus(`Tagged "${holding.ticker}" as ${labelFor(nextSource)}.`, { showUndo: true });
   }
 
   const currentBudget = useMemo(
@@ -2968,6 +3001,7 @@ export function App() {
             syncing={syncing}
             onSyncAccounts={canEdit ? () => handleSync() : undefined}
             onGoToAccounts={() => setActiveTab('accounts')}
+            onUpdateHoldingSource={canEdit ? handleUpdateHoldingSource : undefined}
           />
         )}
 

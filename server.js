@@ -738,12 +738,29 @@ async function runPlaidConnectionSync(
       .where('ownerId', '==', ownerId)
       .get();
 
+    // Preserve user-assigned fundingSource tags ('cash' | 'rsu') across Plaid refreshes
+    const existingFundingByDocId = new Map();
+    const existingFundingByAccTicker = new Map();
+    for (const d of existingHoldSnap.docs) {
+      const data = d.data();
+      if (data.fundingSource === 'rsu' || data.fundingSource === 'cash') {
+        existingFundingByDocId.set(d.id, data.fundingSource);
+        if (data.accountId && data.ticker) {
+          existingFundingByAccTicker.set(`${data.accountId}|${data.ticker}`, data.fundingSource);
+        }
+      }
+    }
+
     const holdingOps = [];
     for (const [docId, payload] of aggregatedHoldings.entries()) {
+      const preservedSource =
+        existingFundingByDocId.get(docId) ||
+        existingFundingByAccTicker.get(`${payload.accountId}|${payload.ticker}`) ||
+        'cash';
       holdingOps.push({
         type: 'set',
         ref: adminDb.collection('holdings').doc(docId),
-        data: payload,
+        data: { ...payload, fundingSource: preservedSource },
       });
     }
     for (const d of existingHoldSnap.docs) {

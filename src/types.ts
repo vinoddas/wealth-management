@@ -293,6 +293,8 @@ export interface AlertItem {
   createdAt: string;
 }
 
+export type HoldingSource = 'cash' | 'rsu';
+
 export interface Holding {
   id: string;
   ownerId: string;
@@ -311,6 +313,7 @@ export interface Holding {
   avgHoldingYears?: number | null;
   holdingPeriodCapped?: boolean;
   firstAcquiredDate?: string | null;
+  fundingSource?: HoldingSource;
   updatedAt: string;
 }
 

@@ -156,7 +156,7 @@ const TOOL_DECLARATIONS = [
   {
     name: 'get_investment_holdings',
     description:
-      'Get synced investment holdings (tickers, shares, market value, cost basis, unrealized gain/loss, portfolio weight) and asset allocation breakdown across investment accounts.',
+      'Get synced investment holdings (tickers, shares, market value, cost basis, unrealized gain/loss, average holding period, fundingSource: cash vs rsu equity grants, portfolio weight), Cash Invested vs. Equity Grants (RSU) wealth origin totals, and asset allocation breakdown across investment accounts.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -171,6 +171,10 @@ const TOOL_DECLARATIONS = [
         securityType: {
           type: Type.STRING,
           description: 'Optional security type filter: etf, mutual_fund, equity, fixed_income, cash, other.',
+        },
+        fundingSource: {
+          type: Type.STRING,
+          description: 'Optional funding source filter: "cash" (cash invested) or "rsu" (equity grants / RSUs).',
         },
       },
     },
@@ -544,10 +548,11 @@ function createWorkspaceTools({ accounts, transactions, categories, budgets, sna
       };
     },
 
-    get_investment_holdings({ accountName, ticker, securityType } = {}) {
+    get_investment_holdings({ accountName, ticker, securityType, fundingSource } = {}) {
       const accQ = normStr(accountName);
       const tickQ = normStr(ticker);
       const typeQ = normStr(securityType);
+      const srcQ = normStr(fundingSource);
 
       const filtered = holdings.filter((h) => {
         const acc = accountMap.get(h.accountId);
@@ -560,21 +565,53 @@ function createWorkspaceTools({ accounts, transactions, categories, budgets, sna
           if (!hay.includes(tickQ)) return false;
         }
         if (typeQ && normStr(h.securityType) !== typeQ) return false;
+        if (srcQ) {
+          const hSrc = h.fundingSource === 'rsu' ? 'rsu' : 'cash';
+          if (hSrc !== srcQ) return false;
+        }
         return true;
       });
 
       const totalValueCents = filtered.reduce((s, h) => s + Number(h.marketValueCents || 0), 0);
       let trackedValueCents = 0;
       let trackedBasisCents = 0;
+      let cashInvestedValueCents = 0;
+      let cashTrackedValueCents = 0;
+      let cashPutInCents = 0;
+      let cashPositionCount = 0;
+      let equityGrantsValueCents = 0;
+      let equityGrantsTrackedValueCents = 0;
+      let equityGrantsVestValueCents = 0;
+      let rsuPositionCount = 0;
       const byType = new Map();
 
       for (const h of filtered) {
         const val = Number(h.marketValueCents || 0);
         const st = h.securityType || 'other';
+        const hasBasis = h.costBasisCents !== null && h.costBasisCents !== undefined;
+        const basis = hasBasis ? Number(h.costBasisCents) : 0;
+        const isRsu = h.fundingSource === 'rsu';
         byType.set(st, (byType.get(st) || 0) + val);
-        if (h.costBasisCents !== null && h.costBasisCents !== undefined) {
+
+        if (isRsu) {
+          equityGrantsValueCents += val;
+          rsuPositionCount += 1;
+          if (hasBasis) {
+            equityGrantsTrackedValueCents += val;
+            equityGrantsVestValueCents += basis;
+          }
+        } else {
+          cashInvestedValueCents += val;
+          cashPositionCount += 1;
+          if (hasBasis) {
+            cashTrackedValueCents += val;
+            cashPutInCents += basis;
+          }
+        }
+
+        if (hasBasis) {
           trackedValueCents += val;
-          trackedBasisCents += Number(h.costBasisCents);
+          trackedBasisCents += basis;
         }
       }
 
@@ -597,11 +634,13 @@ function createWorkspaceTools({ accounts, transactions, categories, budgets, sna
         const val = Number(h.marketValueCents || 0);
         const basis = h.costBasisCents !== null && h.costBasisCents !== undefined ? Number(h.costBasisCents) : null;
         const gain = basis !== null ? val - basis : null;
+        const src = h.fundingSource === 'rsu' ? 'rsu' : 'cash';
         return {
           ticker: h.ticker,
           name: h.name,
           account: acc ? `${acc.institution} — ${acc.name}` : 'Investment Account',
           type: h.securityType,
+          fundingSource: src,
           shares: h.quantity,
           price: fmtUsd(h.priceCents),
           marketValue: fmtUsd(val),
@@ -618,6 +657,9 @@ function createWorkspaceTools({ accounts, transactions, categories, budgets, sna
       });
 
       const unrealizedGainCents = trackedBasisCents > 0 ? trackedValueCents - trackedBasisCents : null;
+      const cashGainCents = cashPutInCents > 0 ? cashTrackedValueCents - cashPutInCents : null;
+      const rsuPostVestGainCents =
+        equityGrantsVestValueCents > 0 ? equityGrantsTrackedValueCents - equityGrantsVestValueCents : null;
 
       return {
         holdingCount: filtered.length,
@@ -627,6 +669,20 @@ function createWorkspaceTools({ accounts, transactions, categories, budgets, sna
           unrealizedGainCents !== null && trackedBasisCents > 0
             ? `${((unrealizedGainCents / trackedBasisCents) * 100).toFixed(1)}%`
             : null,
+        wealthOrigin: {
+          cashInvestedValue: fmtUsd(cashInvestedValueCents),
+          cashInvestedPct:
+            totalValueCents > 0 ? Number(((cashInvestedValueCents / totalValueCents) * 100).toFixed(1)) : 0,
+          cashPutIn: cashPutInCents > 0 ? fmtUsd(cashPutInCents) : null,
+          cashGain: cashGainCents !== null ? fmtUsd(cashGainCents) : null,
+          cashPositionCount,
+          equityGrantsValue: fmtUsd(equityGrantsValueCents),
+          equityGrantsPct:
+            totalValueCents > 0 ? Number(((equityGrantsValueCents / totalValueCents) * 100).toFixed(1)) : 0,
+          equityGrantsVestValue: equityGrantsVestValueCents > 0 ? fmtUsd(equityGrantsVestValueCents) : null,
+          equityGrantsPostVestGain: rsuPostVestGainCents !== null ? fmtUsd(rsuPostVestGainCents) : null,
+          rsuPositionCount,
+        },
         allocation,
         holdings: positions,
       };

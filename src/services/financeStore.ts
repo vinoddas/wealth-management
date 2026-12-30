@@ -31,6 +31,7 @@ import type {
   AccountGroup,
   CategorizationRule,
   Category,
+  HoldingSource,
   MonthlyBudget,
   Transaction,
   TxType,
@@ -953,4 +954,18 @@ export async function importCsvTransactions(
   }
 
   return { imported, skippedDuplicates };
+}
+
+export async function updateHoldingFundingSource(
+  holdingId: string,
+  fundingSource: HoldingSource
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'holdings', holdingId), {
+      fundingSource,
+      updatedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `holdings/${holdingId}`);
+  }
 }

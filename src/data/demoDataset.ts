@@ -1021,6 +1021,7 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       avgHoldingYears: 2.0,
       holdingPeriodCapped: true,
       firstAcquiredDate: null,
+      fundingSource: 'cash',
       updatedAt: nowIso,
     },
     {
@@ -1041,6 +1042,7 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       avgHoldingYears: 1.7,
       holdingPeriodCapped: true,
       firstAcquiredDate: '2025-01-16',
+      fundingSource: 'cash',
       updatedAt: nowIso,
     },
     {
@@ -1061,6 +1063,7 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       avgHoldingYears: 2.0,
       holdingPeriodCapped: true,
       firstAcquiredDate: null,
+      fundingSource: 'cash',
       updatedAt: nowIso,
     },
     {
@@ -1081,6 +1084,7 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       avgHoldingYears: 1.9,
       holdingPeriodCapped: true,
       firstAcquiredDate: '2025-02-04',
+      fundingSource: 'cash',
       updatedAt: nowIso,
     },
     {
@@ -1101,6 +1105,7 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       avgHoldingYears: 1.4,
       holdingPeriodCapped: false,
       firstAcquiredDate: '2025-04-12',
+      fundingSource: 'cash',
       updatedAt: nowIso,
     },
     {
@@ -1121,6 +1126,7 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       avgHoldingYears: 2.0,
       holdingPeriodCapped: true,
       firstAcquiredDate: null,
+      fundingSource: 'cash',
       updatedAt: nowIso,
     },
     {
@@ -1141,6 +1147,7 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       avgHoldingYears: 1.5,
       holdingPeriodCapped: false,
       firstAcquiredDate: '2025-03-19',
+      fundingSource: 'rsu',
       updatedAt: nowIso,
     },
     {
@@ -1161,6 +1168,7 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       avgHoldingYears: 1.1,
       holdingPeriodCapped: false,
       firstAcquiredDate: '2025-09-08',
+      fundingSource: 'cash',
       updatedAt: nowIso,
     },
     {
@@ -1181,6 +1189,7 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       avgHoldingYears: 1.8,
       holdingPeriodCapped: false,
       firstAcquiredDate: '2025-02-22',
+      fundingSource: 'rsu',
       updatedAt: nowIso,
     },
     {
@@ -1201,6 +1210,7 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       avgHoldingYears: null,
       holdingPeriodCapped: false,
       firstAcquiredDate: null,
+      fundingSource: 'cash',
       updatedAt: nowIso,
     },
     {
@@ -1221,6 +1231,7 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
       avgHoldingYears: 0.7,
       holdingPeriodCapped: false,
       firstAcquiredDate: '2026-04-14',
+      fundingSource: 'cash',
       updatedAt: nowIso,
     },
   ];
@@ -1366,10 +1377,10 @@ export function runDemoAssistant(
   const currentMk = getCurrentMonthKey();
   const currentYear = currentMk.slice(0, 4);
 
-  // 0. Investment Holdings / Asset Allocation / Tickers
+  // 0. Investment Holdings / Asset Allocation / Tickers / Wealth Origin (Cash vs RSU)
   if (
     holdings.length > 0 &&
-    /(holding|portfolio|allocation|stock|etf|ticker|vti|voo|vfiax|nvda|msft|aapl|unrealized|investment.*grow|invest)/.test(
+    /(holding|portfolio|allocation|stock|etf|ticker|vti|voo|vfiax|nvda|msft|aapl|unrealized|investment.*grow|invest|rsu|grant|equity|cash invested|wealth origin)/.test(
       q
     )
   ) {
@@ -1377,13 +1388,29 @@ export function runDemoAssistant(
     const sorted = [...holdings].sort((a, b) => b.marketValueCents - a.marketValueCents);
     let trackedVal = 0;
     let trackedBasis = 0;
+    let cashVal = 0;
+    let cashBasis = 0;
+    let rsuVal = 0;
+    let rsuBasis = 0;
+    let rsuCount = 0;
     for (const h of holdings) {
+      const isRsu = h.fundingSource === 'rsu';
+      if (isRsu) {
+        rsuVal += h.marketValueCents;
+        rsuCount += 1;
+        if (h.costBasisCents) rsuBasis += h.costBasisCents;
+      } else {
+        cashVal += h.marketValueCents;
+        if (h.costBasisCents) cashBasis += h.costBasisCents;
+      }
       if (h.costBasisCents) {
         trackedVal += h.marketValueCents;
         trackedBasis += h.costBasisCents;
       }
     }
     const unrealized = trackedBasis > 0 ? trackedVal - trackedBasis : null;
+    const cashShare = totalVal > 0 ? ((cashVal / totalVal) * 100).toFixed(1) : '0.0';
+    const rsuShare = totalVal > 0 ? ((rsuVal / totalVal) * 100).toFixed(1) : '0.0';
     const rows = sorted
       .slice(0, 10)
       .map((h) => {
@@ -1395,7 +1422,8 @@ export function runDemoAssistant(
               ).toFixed(1)}%)`
             : '—';
         const weight = totalVal > 0 ? ((h.marketValueCents / totalVal) * 100).toFixed(1) : '0.0';
-        return `| **${h.ticker}** | ${accMap.get(h.accountId)?.name || 'Investment'} | ${formatCents(h.marketValueCents, false)} | ${gainStr} | ${weight}% |`;
+        const sourceTag = h.fundingSource === 'rsu' ? '★ RSU Grant' : 'Cash Invested';
+        return `| **${h.ticker}** | ${accMap.get(h.accountId)?.name || 'Investment'} | ${sourceTag} | ${formatCents(h.marketValueCents, false)} | ${gainStr} | ${weight}% |`;
       })
       .join('\n');
 
@@ -1403,16 +1431,20 @@ export function runDemoAssistant(
       model: 'Interactive Demo',
       toolsUsed: ['get_investment_holdings'],
       reply: [
-        `### Investment Portfolio & Top Holdings`,
+        `### Investment Portfolio & Wealth Origin`,
         `- **Total Holdings Value:** **${formatCents(totalVal, false)}** across **${holdings.length} positions**`,
+        `- **Cash Invested:** **${formatCents(cashVal, false)}** (**${cashShare}%** of portfolio${cashBasis > 0 ? ` · ${formatCents(cashBasis, false)} tracked cash put in` : ''})`,
+        rsuCount > 0
+          ? `- **Equity Grants (RSU):** **${formatCents(rsuVal, false)}** (**${rsuShare}%** of portfolio across **${rsuCount} positions**${rsuBasis > 0 ? ` · ${formatCents(rsuBasis, false)} vest value` : ''})`
+          : `- **Equity Grants (RSU):** **$0** (click any holding's source badge in **Investments** to tag RSUs)`,
         unrealized !== null
           ? `- **Tracked Unrealized Gain:** **${formatSignedCents(unrealized, false)}** (+${(
               (unrealized / trackedBasis) *
               100
             ).toFixed(1)}% on positions with cost basis)`
           : '',
-        `| Ticker | Account | Value | Unrealized Gain | Weight |`,
-        `| --- | --- | ---: | ---: | ---: |`,
+        `| Ticker | Account | Source | Value | Unrealized Gain | Weight |`,
+        `| --- | --- | --- | ---: | ---: | ---: |`,
         rows,
       ]
         .filter(Boolean)

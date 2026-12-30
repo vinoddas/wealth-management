@@ -294,10 +294,15 @@ service cloud.firestore {
       allow delete: if canEditWorkspace(resource.data.ownerId);
     }
 
-    // Server-synced Plaid investment holdings (read-only to workspace members, written exclusively via Admin SDK)
+    // Server-synced Plaid investment holdings (editors may only tag fundingSource as cash or rsu; all Plaid fields are immutable)
     match /holdings/{holdingId} {
       allow get, list: if canReadWorkspace(resource.data.ownerId);
-      allow write: if false;
+      allow create, delete: if false;
+      allow update: if canEditWorkspace(resource.data.ownerId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fundingSource', 'updatedAt'])
+        && request.resource.data.fundingSource is string
+        && request.resource.data.fundingSource in ['cash', 'rsu']
+        && isNonEmptyString(request.resource.data.updatedAt, 64);
     }
 
     // Server-only platform admin allowlist
