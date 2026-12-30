@@ -3,6 +3,7 @@ import { onAuthStateChanged, type User } from 'firebase/auth';
 import { collection, onSnapshot, query, where, type Unsubscribe } from 'firebase/firestore';
 import {
   Bell,
+  Briefcase,
   CreditCard,
   ExternalLink,
   KeyRound,
@@ -93,6 +94,7 @@ import {
 } from './data/transferMatcher';
 import { OverviewView } from './components/OverviewView';
 import { CashFlowView } from './components/CashFlowView';
+import { InvestmentsView } from './components/InvestmentsView';
 import { TransactionsView, type QuickFilter } from './components/TransactionsView';
 import { BudgetsView } from './components/BudgetsView';
 import { AccountsView } from './components/AccountsView';
@@ -113,6 +115,7 @@ import type {
   AlertItem,
   CategorizationRule,
   Category,
+  Holding,
   MonthlyBudget,
   NetWorthSnapshot,
   PlaidStatusResponse,
@@ -241,6 +244,7 @@ export function App() {
 
   // Live Firestore state (populated after sign-in + authorization, or seeded in-memory in /demo)
   const [liveAccounts, setLiveAccounts] = useState<Account[]>(() => demoBundle?.accounts ?? []);
+  const [liveHoldings, setLiveHoldings] = useState<Holding[]>(() => demoBundle?.holdings ?? []);
   const [liveTransactions, setLiveTransactions] = useState<Transaction[]>(
     () => demoBundle?.transactions ?? []
   );
@@ -375,6 +379,7 @@ export function App() {
   const applyDemoBundle = useCallback((bundle: DemoWorkspaceData) => {
     setWorkspaceCtx(bundle.workspaceCtx);
     setLiveAccounts(bundle.accounts);
+    setLiveHoldings(bundle.holdings);
     setLiveTransactions(bundle.transactions);
     setLiveCategories(bundle.categories);
     setLiveBudgets(bundle.budgets);
@@ -405,6 +410,7 @@ export function App() {
         setWorkspaceLoadError(null);
         setWorkspaceLoading(false);
         setLiveAccounts([]);
+        setLiveHoldings([]);
         setLiveTransactions([]);
         setLiveCategories([]);
         setLiveBudgets([]);
@@ -427,6 +433,7 @@ export function App() {
     if (isDemoMode) return;
     if (!user || !workspaceCtx?.authorized || !workspaceCtx.workspaceOwnerId) {
       setLiveAccounts([]);
+      setLiveHoldings([]);
       setLiveTransactions([]);
       setLiveCategories([]);
       setLiveBudgets([]);
@@ -444,6 +451,11 @@ export function App() {
         query(collection(db, 'accounts'), where('ownerId', '==', ownerUid)),
         (snap) => setLiveAccounts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Account, 'id'>) }))),
         (err) => handleFirestoreError(err, OperationType.LIST, 'accounts')
+      ),
+      onSnapshot(
+        query(collection(db, 'holdings'), where('ownerId', '==', ownerUid)),
+        (snap) => setLiveHoldings(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Holding, 'id'>) }))),
+        (err) => handleFirestoreError(err, OperationType.LIST, 'holdings')
       ),
       onSnapshot(
         query(collection(db, 'transactions'), where('ownerId', '==', ownerUid)),
@@ -2340,6 +2352,7 @@ export function App() {
   const navItems: { id: ActiveTab; label: string; icon: React.ReactNode; badge?: number }[] = [
     { id: 'overview', label: 'Overview', icon: <LayoutDashboard className="w-4 h-4" /> },
     { id: 'cashflow', label: 'Cash Flow', icon: <TrendingUp className="w-4 h-4" /> },
+    { id: 'investments', label: 'Investments', icon: <Briefcase className="w-4 h-4" /> },
     {
       id: 'transactions',
       label: 'Transactions',
@@ -2942,6 +2955,19 @@ export function App() {
               setQuickFilter(txType || 'all');
               setActiveTab('transactions');
             }}
+          />
+        )}
+
+        {activeTab === 'investments' && (
+          <InvestmentsView
+            accounts={liveAccounts}
+            holdings={liveHoldings}
+            snapshots={liveSnapshots}
+            transactions={liveTransactions}
+            canEdit={canEdit}
+            syncing={syncing}
+            onSyncAccounts={canEdit ? () => handleSync() : undefined}
+            onGoToAccounts={() => setActiveTab('accounts')}
           />
         )}
 
@@ -3712,6 +3738,7 @@ export function App() {
             ? (q) =>
                 runDemoAssistant(q, {
                   accounts: liveAccounts,
+                  holdings: liveHoldings,
                   transactions: liveTransactions,
                   categories,
                   budgets: liveBudgets,

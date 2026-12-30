@@ -404,12 +404,22 @@ async function runPlaidConnectionSync(
     }
   }
 
-  // 2b. Pull investment account balances via /investments/holdings/get (also activates consented Investments on Update Mode Items like Robinhood)
+  // 2b. Pull investment account balances + holdings/securities via /investments/holdings/get
+  let plaidHoldings = [];
+  let plaidSecurities = [];
+  let holdingsFetched = false;
+  const holdingsAccountExternalIds = new Set();
   try {
     const holdResp = await plaid.investmentsHoldingsGet({ access_token: accessToken });
+    holdingsFetched = true;
     for (const acc of holdResp.data.accounts || []) {
       accountsByExternalId.set(acc.account_id, acc);
+      if (String(acc.type || '').toLowerCase() === 'investment') {
+        holdingsAccountExternalIds.add(acc.account_id);
+      }
     }
+    plaidHoldings = Array.isArray(holdResp.data.holdings) ? holdResp.data.holdings : [];
+    plaidSecurities = Array.isArray(holdResp.data.securities) ? holdResp.data.securities : [];
   } catch (err) {
     const code = err.response?.data?.error_code;
     if (code === 'ITEM_LOGIN_REQUIRED') throw err;
@@ -530,6 +540,128 @@ async function runPlaidConnectionSync(
     );
   }
   await accBatch.commit();
+
+  // 3b. Upsert Investment Holdings & Securities (when /investments/holdings/get succeeded for this connection)
+  let holdingsSyncedCount = 0;
+  if (holdingsFetched && (plaidHoldings.length > 0 || holdingsAccountExternalIds.size > 0)) {
+    const secById = new Map();
+    for (const sec of plaidSecurities) {
+      if (sec?.security_id) secById.set(sec.security_id, sec);
+    }
+
+    const classifySecurityType = (sec) => {
+      const t = String(sec?.type || '').toLowerCase();
+      const sub = String(sec?.subtype || '').toLowerCase();
+      const name = String(sec?.name || '').toLowerCase();
+      if (t === 'cash' || sub.includes('money market') || sub.includes('cash') || sec?.is_cash_equivalent) {
+        return 'cash';
+      }
+      if (t === 'etf' || sub === 'etf') return 'etf';
+      if (t === 'mutual fund' || sub.includes('mutual fund')) return 'mutual_fund';
+      if (t === 'fixed income' || sub.includes('bond') || sub.includes('treasury') || sub.includes('cd') || name.includes('bond')) {
+        return 'fixed_income';
+      }
+      if (t === 'equity' || sub === 'common stock' || sub === 'preferred stock') return 'equity';
+      return 'other';
+    };
+
+    const syncedAccDocIds = new Set();
+    for (const extAccId of holdingsAccountExternalIds) {
+      const docId = accountIdMap.get(extAccId);
+      if (docId) syncedAccDocIds.add(docId);
+    }
+    for (const h of plaidHoldings) {
+      const docId = accountIdMap.get(h.account_id);
+      if (docId) syncedAccDocIds.add(docId);
+    }
+
+    // Aggregate duplicate (accountId, securityId) rows if any brokerage splits lots across rows
+    const aggregatedHoldings = new Map();
+    for (const h of plaidHoldings) {
+      const accountDocId = accountIdMap.get(h.account_id);
+      if (!accountDocId || !h.security_id) continue;
+      const qty = Number(h.quantity || 0);
+      const valCents = Math.round(Number(h.institution_value || 0) * 100);
+      if (qty === 0 && valCents === 0) continue;
+
+      const sec = secById.get(h.security_id) || {};
+      const safeSecId = String(h.security_id).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+      const holdingDocId = `${accountDocId}_${safeSecId}`;
+      const priceNum = Number(h.institution_price ?? sec.close_price ?? 0);
+      const priceCents = Math.round(priceNum * 100);
+      const hasCostBasis = h.cost_basis !== null && h.cost_basis !== undefined && Number.isFinite(Number(h.cost_basis));
+      const costBasisCents = hasCostBasis ? Math.round(Number(h.cost_basis) * 100) : null;
+
+      const existingAgg = aggregatedHoldings.get(holdingDocId);
+      if (existingAgg) {
+        existingAgg.quantity = Number((existingAgg.quantity + qty).toFixed(6));
+        existingAgg.marketValueCents += valCents;
+        if (existingAgg.costBasisCents !== null && costBasisCents !== null) {
+          existingAgg.costBasisCents += costBasisCents;
+        } else if (costBasisCents === null) {
+          existingAgg.costBasisCents = null;
+        }
+      } else {
+        const rawTicker = String(sec.ticker_symbol || '').trim().toUpperCase();
+        const rawName = String(sec.name || rawTicker || 'Security').trim().slice(0, 140);
+        const ticker = rawTicker
+          ? rawTicker.slice(0, 24)
+          : classifySecurityType(sec) === 'cash'
+            ? 'CASH'
+            : rawName.slice(0, 12).toUpperCase();
+
+        aggregatedHoldings.set(holdingDocId, {
+          ownerId,
+          accountId: accountDocId,
+          connectionId: connectionDoc.id,
+          securityId: String(h.security_id).slice(0, 128),
+          ticker,
+          name: rawName,
+          securityType: classifySecurityType(sec),
+          rawType: String(sec.subtype || sec.type || 'other').slice(0, 48),
+          quantity: Number(qty.toFixed(6)),
+          priceCents,
+          marketValueCents: valCents,
+          costBasisCents,
+          priceAsOf: h.institution_price_as_of || sec.close_price_as_of || null,
+          updatedAt: nowIso,
+        });
+      }
+    }
+
+    const existingHoldSnap = await adminDb
+      .collection('holdings')
+      .where('ownerId', '==', ownerId)
+      .get();
+
+    const holdingOps = [];
+    for (const [docId, payload] of aggregatedHoldings.entries()) {
+      holdingOps.push({
+        type: 'set',
+        ref: adminDb.collection('holdings').doc(docId),
+        data: payload,
+      });
+    }
+    for (const d of existingHoldSnap.docs) {
+      const data = d.data();
+      if (
+        (syncedAccDocIds.has(data.accountId) || data.connectionId === connectionDoc.id) &&
+        !aggregatedHoldings.has(d.id)
+      ) {
+        holdingOps.push({ type: 'delete', ref: d.ref });
+      }
+    }
+
+    for (let i = 0; i < holdingOps.length; i += 400) {
+      const batch = adminDb.batch();
+      for (const op of holdingOps.slice(i, i + 400)) {
+        if (op.type === 'set') batch.set(op.ref, op.data);
+        else batch.delete(op.ref);
+      }
+      await batch.commit();
+    }
+    holdingsSyncedCount = aggregatedHoldings.size;
+  }
 
   // 4. Upsert Transactions (skip full transactions read completely when Plaid returned 0 tx changes!)
   let addedCount = 0;
@@ -738,6 +870,7 @@ async function runPlaidConnectionSync(
     pairedCount,
     migratedAccountsCount,
     accountsSynced: latestAccounts.length,
+    holdingsSyncedCount,
   };
 }
 
@@ -2196,13 +2329,20 @@ app.delete('/api/accounts/:accountId', requireAuth, requireOwner, async (req, re
     // Delete account doc
     await accRef.delete();
 
-    // Cascade-delete all transactions tied to this account
-    const txSnap = await adminDb
-      .collection('transactions')
-      .where('ownerId', '==', uid)
-      .where('accountId', '==', accountId)
-      .get();
-    await deleteDocRefsInBatches(txSnap.docs.map((d) => d.ref));
+    // Cascade-delete all transactions & holdings tied to this account
+    const [txSnap, holdSnap] = await Promise.all([
+      adminDb
+        .collection('transactions')
+        .where('ownerId', '==', uid)
+        .where('accountId', '==', accountId)
+        .get(),
+      adminDb
+        .collection('holdings')
+        .where('ownerId', '==', uid)
+        .where('accountId', '==', accountId)
+        .get(),
+    ]);
+    await deleteDocRefsInBatches([...txSnap.docs.map((d) => d.ref), ...holdSnap.docs.map((d) => d.ref)]);
 
     // If this was the last account under a Plaid connection, remove the Plaid Item & connection doc
     let removedConnection = false;
@@ -2241,13 +2381,14 @@ app.delete('/api/accounts/:accountId', requireAuth, requireOwner, async (req, re
   }
 });
 
-// Remove orphaned transactions (no matching account) and disconnected zombie Plaid Items (Owner-only)
+// Remove orphaned transactions/holdings (no matching account) and disconnected zombie Plaid Items (Owner-only)
 app.post('/api/data/cleanup-orphans', requireAuth, requireOwner, async (req, res) => {
   try {
     const uid = req.workspaceOwnerId;
-    const [accSnap, txSnap, connSnap, plaidCtx] = await Promise.all([
+    const [accSnap, txSnap, holdSnap, connSnap, plaidCtx] = await Promise.all([
       adminDb.collection('accounts').where('ownerId', '==', uid).get(),
       adminDb.collection('transactions').where('ownerId', '==', uid).get(),
+      adminDb.collection('holdings').where('ownerId', '==', uid).get(),
       adminDb.collection('plaidConnections').where('ownerId', '==', uid).get(),
       getPlaidClientForWorkspace(uid),
     ]);
@@ -2257,7 +2398,7 @@ app.post('/api/data/cleanup-orphans', requireAuth, requireOwner, async (req, res
       accSnap.docs.map((d) => d.data().connectionId).filter(Boolean)
     );
 
-    // 1. Collect orphaned transactions (missing account) + superseded pending duplicates
+    // 1. Collect orphaned transactions (missing account) + superseded pending duplicates + orphaned holdings
     const settledPendingIds = new Set(
       txSnap.docs
         .map((d) => d.data().pendingTransactionId)
@@ -2273,7 +2414,10 @@ app.post('/api/data/cleanup-orphans', requireAuth, requireOwner, async (req, res
         txRefsToDelete.push(d.ref);
       }
     }
-    await deleteDocRefsInBatches(txRefsToDelete);
+    const orphanHoldingRefs = holdSnap.docs
+      .filter((d) => !activeAccountIds.has(d.data().accountId))
+      .map((d) => d.ref);
+    await deleteDocRefsInBatches([...txRefsToDelete, ...orphanHoldingRefs]);
 
     // 2. Remove zombie plaidConnections with 0 remaining accounts
     let deletedConnections = 0;
@@ -2326,7 +2470,7 @@ app.post('/api/data/clear', requireAuth, requireOwner, async (req, res) => {
       await cDoc.ref.delete();
     }
 
-    const collections = ['accounts', 'transactions', 'budgets', 'rules', 'snapshots'];
+    const collections = ['accounts', 'holdings', 'transactions', 'budgets', 'rules', 'snapshots'];
     for (const col of collections) {
       const snap = await adminDb.collection(col).where('ownerId', '==', uid).get();
       await deleteDocRefsInBatches(snap.docs.map((d) => d.ref));
@@ -2891,7 +3035,7 @@ app.post('/api/assistant/chat', requireAuth, async (req, res) => {
 app.get('/api/export', requireAuth, async (req, res) => {
   try {
     const uid = req.workspaceOwnerId;
-    const collections = ['accounts', 'transactions', 'categories', 'budgets', 'rules', 'snapshots'];
+    const collections = ['accounts', 'holdings', 'transactions', 'categories', 'budgets', 'rules', 'snapshots'];
     const payload = { exportedAt: new Date().toISOString() };
     for (const col of collections) {
       const snap = await adminDb.collection(col).where('ownerId', '==', uid).get();

@@ -14,6 +14,7 @@ import type {
   AlertSettings,
   CategorizationRule,
   Category,
+  Holding,
   MonthlyBudget,
   MonthlySummaryData,
   MonthlySummarySettings,
@@ -47,6 +48,7 @@ export const DEMO_BUDGET_TARGETS_CENTS: Record<string, number> = {
 export interface DemoWorkspaceData {
   workspaceCtx: WorkspaceContext;
   accounts: Account[];
+  holdings: Holding[];
   transactions: Transaction[];
   categories: Category[];
   budgets: MonthlyBudget[];
@@ -999,9 +1001,201 @@ export function buildDemoWorkspaceData(): DemoWorkspaceData {
     redirectUriWarning: null,
   };
 
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const holdings: Holding[] = [
+    {
+      id: `${acc401k}_vfiax`,
+      ownerId,
+      accountId: acc401k,
+      connectionId: connVanguard,
+      securityId: 'sec_vfiax',
+      ticker: 'VFIAX',
+      name: 'Vanguard 500 Index Fund Admiral',
+      securityType: 'mutual_fund',
+      rawType: 'mutual fund',
+      quantity: 342.5,
+      priceCents: 54540,
+      marketValueCents: 18680000,
+      costBasisCents: null,
+      priceAsOf: todayIso,
+      updatedAt: nowIso,
+    },
+    {
+      id: `${accBrok}_vti`,
+      ownerId,
+      accountId: accBrok,
+      connectionId: connVanguard,
+      securityId: 'sec_vti',
+      ticker: 'VTI',
+      name: 'Vanguard Total Stock Market ETF',
+      securityType: 'etf',
+      rawType: 'etf',
+      quantity: 345,
+      priceCents: 29420,
+      marketValueCents: 10150000,
+      costBasisCents: 7920000,
+      priceAsOf: todayIso,
+      updatedAt: nowIso,
+    },
+    {
+      id: `${acc401k}_vtiax`,
+      ownerId,
+      accountId: acc401k,
+      connectionId: connVanguard,
+      securityId: 'sec_vtiax',
+      ticker: 'VTIAX',
+      name: 'Vanguard Total International Stock Index',
+      securityType: 'mutual_fund',
+      rawType: 'mutual fund',
+      quantity: 1580,
+      priceCents: 3449,
+      marketValueCents: 5450000,
+      costBasisCents: null,
+      priceAsOf: todayIso,
+      updatedAt: nowIso,
+    },
+    {
+      id: `${accIra}_voo`,
+      ownerId,
+      accountId: accIra,
+      connectionId: connVanguard,
+      securityId: 'sec_voo',
+      ticker: 'VOO',
+      name: 'Vanguard S&P 500 ETF',
+      securityType: 'etf',
+      rawType: 'etf',
+      quantity: 88.2,
+      priceCents: 54649,
+      marketValueCents: 4820000,
+      costBasisCents: 3610000,
+      priceAsOf: todayIso,
+      updatedAt: nowIso,
+    },
+    {
+      id: `${accBrok}_vxus`,
+      ownerId,
+      accountId: accBrok,
+      connectionId: connVanguard,
+      securityId: 'sec_vxus',
+      ticker: 'VXUS',
+      name: 'Vanguard Total International Stock ETF',
+      securityType: 'etf',
+      rawType: 'etf',
+      quantity: 462,
+      priceCents: 6342,
+      marketValueCents: 2930000,
+      costBasisCents: 2540000,
+      priceAsOf: todayIso,
+      updatedAt: nowIso,
+    },
+    {
+      id: `${acc401k}_vbtlx`,
+      ownerId,
+      accountId: acc401k,
+      connectionId: connVanguard,
+      securityId: 'sec_vbtlx',
+      ticker: 'VBTLX',
+      name: 'Vanguard Total Bond Market Index',
+      securityType: 'fixed_income',
+      rawType: 'bond fund',
+      quantity: 2810,
+      priceCents: 968,
+      marketValueCents: 2720000,
+      costBasisCents: null,
+      priceAsOf: todayIso,
+      updatedAt: nowIso,
+    },
+    {
+      id: `${accRhInv}_nvda`,
+      ownerId,
+      accountId: accRhInv,
+      connectionId: connRobinhood,
+      securityId: 'sec_nvda',
+      ticker: 'NVDA',
+      name: 'NVIDIA Corporation',
+      securityType: 'equity',
+      rawType: 'common stock',
+      quantity: 132,
+      priceCents: 14167,
+      marketValueCents: 1870000,
+      costBasisCents: 1120000,
+      priceAsOf: todayIso,
+      updatedAt: nowIso,
+    },
+    {
+      id: `${accIra}_qqqm`,
+      ownerId,
+      accountId: accIra,
+      connectionId: connVanguard,
+      securityId: 'sec_qqqm',
+      ticker: 'QQQM',
+      name: 'Invesco NASDAQ 100 ETF',
+      securityType: 'etf',
+      rawType: 'etf',
+      quantity: 74,
+      priceCents: 21622,
+      marketValueCents: 1600000,
+      costBasisCents: 1230000,
+      priceAsOf: todayIso,
+      updatedAt: nowIso,
+    },
+    {
+      id: `${accRhInv}_msft`,
+      ownerId,
+      accountId: accRhInv,
+      connectionId: connRobinhood,
+      securityId: 'sec_msft',
+      ticker: 'MSFT',
+      name: 'Microsoft Corporation',
+      securityType: 'equity',
+      rawType: 'common stock',
+      quantity: 28,
+      priceCents: 44643,
+      marketValueCents: 1250000,
+      costBasisCents: 980000,
+      priceAsOf: todayIso,
+      updatedAt: nowIso,
+    },
+    {
+      id: `${accBrok}_vmfxx`,
+      ownerId,
+      accountId: accBrok,
+      connectionId: connVanguard,
+      securityId: 'sec_vmfxx',
+      ticker: 'VMFXX',
+      name: 'Vanguard Federal Money Market Fund',
+      securityType: 'cash',
+      rawType: 'money market',
+      quantity: 12000,
+      priceCents: 100,
+      marketValueCents: 1200000,
+      costBasisCents: 1200000,
+      priceAsOf: todayIso,
+      updatedAt: nowIso,
+    },
+    {
+      id: `${accRhInv}_aapl`,
+      ownerId,
+      accountId: accRhInv,
+      connectionId: connRobinhood,
+      securityId: 'sec_aapl',
+      ticker: 'AAPL',
+      name: 'Apple Inc.',
+      securityType: 'equity',
+      rawType: 'common stock',
+      quantity: 31,
+      priceCents: 23871,
+      marketValueCents: 740000,
+      costBasisCents: 590000,
+      priceAsOf: todayIso,
+      updatedAt: nowIso,
+    },
+  ];
+
   return {
     workspaceCtx,
     accounts,
+    holdings,
     transactions,
     categories,
     budgets,
@@ -1125,6 +1319,7 @@ export function runDemoAssistant(
   question: string,
   state: {
     accounts: Account[];
+    holdings?: Holding[];
     transactions: Transaction[];
     categories: Category[];
     budgets: MonthlyBudget[];
@@ -1132,11 +1327,65 @@ export function runDemoAssistant(
   }
 ): { reply: string; model: string; toolsUsed: string[] } {
   const q = question.toLowerCase();
-  const { accounts, transactions, categories, budgets, snapshots } = state;
+  const { accounts, holdings = [], transactions, categories, budgets, snapshots } = state;
   const catMap = new Map(categories.map((c) => [c.slug, c]));
   const accMap = new Map(accounts.map((a) => [a.id, a]));
   const currentMk = getCurrentMonthKey();
   const currentYear = currentMk.slice(0, 4);
+
+  // 0. Investment Holdings / Asset Allocation / Tickers
+  if (
+    holdings.length > 0 &&
+    /(holding|portfolio|allocation|stock|etf|ticker|vti|voo|vfiax|nvda|msft|aapl|unrealized|investment.*grow|invest)/.test(
+      q
+    )
+  ) {
+    const totalVal = holdings.reduce((s, h) => s + h.marketValueCents, 0);
+    const sorted = [...holdings].sort((a, b) => b.marketValueCents - a.marketValueCents);
+    let trackedVal = 0;
+    let trackedBasis = 0;
+    for (const h of holdings) {
+      if (h.costBasisCents) {
+        trackedVal += h.marketValueCents;
+        trackedBasis += h.costBasisCents;
+      }
+    }
+    const unrealized = trackedBasis > 0 ? trackedVal - trackedBasis : null;
+    const rows = sorted
+      .slice(0, 10)
+      .map((h) => {
+        const gainStr =
+          h.costBasisCents && h.costBasisCents > 0
+            ? `${formatSignedCents(h.marketValueCents - h.costBasisCents, false)} (${(
+                ((h.marketValueCents - h.costBasisCents) / h.costBasisCents) *
+                100
+              ).toFixed(1)}%)`
+            : '—';
+        const weight = totalVal > 0 ? ((h.marketValueCents / totalVal) * 100).toFixed(1) : '0.0';
+        return `| **${h.ticker}** | ${accMap.get(h.accountId)?.name || 'Investment'} | ${formatCents(h.marketValueCents, false)} | ${gainStr} | ${weight}% |`;
+      })
+      .join('\n');
+
+    return {
+      model: 'Interactive Demo',
+      toolsUsed: ['get_investment_holdings'],
+      reply: [
+        `### Investment Portfolio & Top Holdings`,
+        `- **Total Holdings Value:** **${formatCents(totalVal, false)}** across **${holdings.length} positions**`,
+        unrealized !== null
+          ? `- **Tracked Unrealized Gain:** **${formatSignedCents(unrealized, false)}** (+${(
+              (unrealized / trackedBasis) *
+              100
+            ).toFixed(1)}% on positions with cost basis)`
+          : '',
+        `| Ticker | Account | Value | Unrealized Gain | Weight |`,
+        `| --- | --- | ---: | ---: | ---: |`,
+        rows,
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+    };
+  }
 
   // 1. Recurring / Subscriptions
   if (/(recurring|subscrip|monthly bill|bills|hike|netflix|spotify)/.test(q)) {

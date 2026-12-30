@@ -153,9 +153,31 @@ const TOOL_DECLARATIONS = [
       },
     },
   },
+  {
+    name: 'get_investment_holdings',
+    description:
+      'Get synced investment holdings (tickers, shares, market value, cost basis, unrealized gain/loss, portfolio weight) and asset allocation breakdown across investment accounts.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        accountName: {
+          type: Type.STRING,
+          description: 'Optional partial account or institution name filter.',
+        },
+        ticker: {
+          type: Type.STRING,
+          description: 'Optional ticker symbol or security name filter.',
+        },
+        securityType: {
+          type: Type.STRING,
+          description: 'Optional security type filter: etf, mutual_fund, equity, fixed_income, cash, other.',
+        },
+      },
+    },
+  },
 ];
 
-function createWorkspaceTools({ accounts, transactions, categories, budgets, snapshots }) {
+function createWorkspaceTools({ accounts, transactions, categories, budgets, snapshots, holdings = [] }) {
   const accountMap = new Map(accounts.map((a) => [a.id, a]));
   const categoryMap = new Map(categories.map((c) => [c.slug, c]));
 
@@ -521,6 +543,90 @@ function createWorkspaceTools({ accounts, transactions, categories, budgets, sna
         categories: rows.map(({ actualCents: _c, ...rest }) => rest),
       };
     },
+
+    get_investment_holdings({ accountName, ticker, securityType } = {}) {
+      const accQ = normStr(accountName);
+      const tickQ = normStr(ticker);
+      const typeQ = normStr(securityType);
+
+      const filtered = holdings.filter((h) => {
+        const acc = accountMap.get(h.accountId);
+        if (accQ) {
+          const hay = normStr(`${acc?.name || ''} ${acc?.institution || ''}`);
+          if (!hay.includes(accQ)) return false;
+        }
+        if (tickQ) {
+          const hay = normStr(`${h.ticker || ''} ${h.name || ''}`);
+          if (!hay.includes(tickQ)) return false;
+        }
+        if (typeQ && normStr(h.securityType) !== typeQ) return false;
+        return true;
+      });
+
+      const totalValueCents = filtered.reduce((s, h) => s + Number(h.marketValueCents || 0), 0);
+      let trackedValueCents = 0;
+      let trackedBasisCents = 0;
+      const byType = new Map();
+
+      for (const h of filtered) {
+        const val = Number(h.marketValueCents || 0);
+        const st = h.securityType || 'other';
+        byType.set(st, (byType.get(st) || 0) + val);
+        if (h.costBasisCents !== null && h.costBasisCents !== undefined) {
+          trackedValueCents += val;
+          trackedBasisCents += Number(h.costBasisCents);
+        }
+      }
+
+      const allocation = [...byType.entries()]
+        .map(([type, cents]) => ({
+          type,
+          value: fmtUsd(cents),
+          pct: totalValueCents > 0 ? Number(((cents / totalValueCents) * 100).toFixed(1)) : 0,
+          cents,
+        }))
+        .sort((a, b) => b.cents - a.cents)
+        .map(({ cents: _c, ...rest }) => rest);
+
+      const sorted = [...filtered].sort(
+        (a, b) => Number(b.marketValueCents || 0) - Number(a.marketValueCents || 0)
+      );
+
+      const positions = sorted.slice(0, 30).map((h) => {
+        const acc = accountMap.get(h.accountId);
+        const val = Number(h.marketValueCents || 0);
+        const basis = h.costBasisCents !== null && h.costBasisCents !== undefined ? Number(h.costBasisCents) : null;
+        const gain = basis !== null ? val - basis : null;
+        return {
+          ticker: h.ticker,
+          name: h.name,
+          account: acc ? `${acc.institution} — ${acc.name}` : 'Investment Account',
+          type: h.securityType,
+          shares: h.quantity,
+          price: fmtUsd(h.priceCents),
+          marketValue: fmtUsd(val),
+          costBasis: basis !== null ? fmtUsd(basis) : null,
+          unrealizedGain: gain !== null ? fmtUsd(gain) : null,
+          unrealizedGainPct:
+            gain !== null && basis && basis > 0 ? `${((gain / basis) * 100).toFixed(1)}%` : null,
+          weightPct: totalValueCents > 0 ? Number(((val / totalValueCents) * 100).toFixed(1)) : 0,
+        };
+      });
+
+      const unrealizedGainCents = trackedBasisCents > 0 ? trackedValueCents - trackedBasisCents : null;
+
+      return {
+        holdingCount: filtered.length,
+        totalMarketValue: fmtUsd(totalValueCents),
+        trackedUnrealizedGain: unrealizedGainCents !== null ? fmtUsd(unrealizedGainCents) : null,
+        trackedUnrealizedGainPct:
+          unrealizedGainCents !== null && trackedBasisCents > 0
+            ? `${((unrealizedGainCents / trackedBasisCents) * 100).toFixed(1)}%`
+            : null,
+        allocation,
+        holdings: positions,
+      };
+    },
   };
 }
 
@@ -532,12 +638,13 @@ export async function runSampatAssistant({
   messages,
 }) {
   // Load workspace financial data once per request for fast, exact tool execution
-  const [accSnap, txSnap, catSnap, budgetSnap, snapSnap] = await Promise.all([
+  const [accSnap, txSnap, catSnap, budgetSnap, snapSnap, holdSnap] = await Promise.all([
     adminDb.collection('accounts').where('ownerId', '==', ownerId).get(),
     adminDb.collection('transactions').where('ownerId', '==', ownerId).get(),
     adminDb.collection('categories').where('ownerId', '==', ownerId).get(),
     adminDb.collection('budgets').where('ownerId', '==', ownerId).get(),
     adminDb.collection('snapshots').where('ownerId', '==', ownerId).get(),
+    adminDb.collection('holdings').where('ownerId', '==', ownerId).get(),
   ]);
 
   const accounts = accSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
@@ -545,6 +652,7 @@ export async function runSampatAssistant({
   const categories = catSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
   const budgets = budgetSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
   const snapshots = snapSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  const holdings = holdSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
 
   const sortedDates = transactions
     .map((t) => t.date)
@@ -559,7 +667,7 @@ export async function runSampatAssistant({
 
 Context:
 - Today's date: ${todayIso}
-- Accounts tracked: ${accounts.length}
+- Accounts tracked: ${accounts.length} (${holdings.length} synced investment holdings)
 - Transactions available: ${transactions.length} (date range: ${minDate} to ${maxDate})
 - Categories: ${categoryNames || 'Standard categories'}
 
@@ -570,7 +678,14 @@ Rules:
 4. If the user asks about a period outside [${minDate}..${maxDate}], mention clearly what date range is available in their synced history.
 5. You are strictly read-only — if asked to modify/categorize transactions, explain how they can do it in Sampat (e.g., Transactions tab or Rules).`;
 
-  const tools = createWorkspaceTools({ accounts, transactions, categories, budgets, snapshots });
+  const tools = createWorkspaceTools({
+    accounts,
+    transactions,
+    categories,
+    budgets,
+    snapshots,
+    holdings,
+  });
 
   // Format recent conversation history (last 10 turns)
   const trimmedHistory = (Array.isArray(messages) ? messages : [])

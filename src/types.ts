@@ -293,4 +293,29 @@ export interface AlertItem {
   createdAt: string;
 }
 
-export type ActiveTab = 'overview' | 'cashflow' | 'transactions' | 'budgets' | 'accounts' | 'settings';
+export interface Holding {
+  id: string;
+  ownerId: string;
+  accountId: string;
+  connectionId?: string;
+  securityId: string;
+  ticker: string;
+  name: string;
+  securityType: 'etf' | 'mutual_fund' | 'equity' | 'fixed_income' | 'cash' | 'other';
+  rawType?: string;
+  quantity: number;
+  priceCents: number;
+  marketValueCents: number;
+  costBasisCents: number | null;
+  priceAsOf?: string | null;
+  updatedAt: string;
+}
+
+export type ActiveTab =
+  | 'overview'
+  | 'cashflow'
+  | 'investments'
+  | 'transactions'
+  | 'budgets'
+  | 'accounts'
+  | 'settings';

@@ -35,6 +35,7 @@ const TOOL_LABELS: Record<string, string> = {
   get_recurring_charges: 'Recurring Charges',
   get_net_worth_history: 'Net Worth History',
   get_budget_status: 'Budgets',
+  get_investment_holdings: 'Investment Holdings',
 };
 
 function formatModelLabel(model?: string): string {
