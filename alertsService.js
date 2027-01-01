@@ -166,17 +166,122 @@ function buildAlertDocId(ownerId, recipientEmail, dedupeKey) {
   return `al_${hash}`;
 }
 
+const CC_PAYMENT_UNIVERSAL_RE =
+  /\b(credit\s*card\s*(pay(ment)?|pmt|pymt|autopay|auto[\s-]*pay|bill|e-?pay(ment)?)|(cc|card)\s*(pay(ment)?|pmt|pymt|autopay|auto[\s-]*pay|e-?pay(ment)?)|crcardpmt|cardmember\s*serv|payment\s*[-–—]?\s*thank\s*you|thank\s*you\s*payment|autopay\s*(pymt|payment)|automatic\s*payment\s*[-–—]?\s*thank|online\s*payment\s*[-–—]?\s*thank|mobile\s*payment\s*[-–—]?\s*thank|electronic\s*payment\s*received|amex\s*e-?payment|chase\s*credit\s*crd|citi\s*card\s*online|citicards?\s*(autopay|payment|online|bill)|capital\s*one\s*(crcardpmt|mobile\s*pmt|online\s*pmt|autopay)|applecard\s*gsbank|discover\s*e-?payment|barclaycard\s*(us|payment|autopay)|bank\s*of\s*america\s*credit\s*card)\b/i;
+
+const CC_ISSUER_BANK_RE =
+  /\b(chase|amex|american\s*express|citi|citibank|citicards?|capital\s*one|discover|barclay(s|card)?|wells\s*fargo|bank\s*of\s*america|bofa|us\s*bank|robinhood\s*(gold|credit|card)|apple\s*card|applecard|goldman\s*sachs|bilt|synchrony|sofi\s*(credit|card)|marcus|elan|fidelity\s*rewards|hsbc\s*(credit|card)|td\s*card|pnc\s*card|usaa\s*credit)\b/i;
+
+const PAYMENT_KEYWORD_RE =
+  /\b(e-?pay(ment)?|autopay|auto[\s-]*pay|payment|pmt|pymt|bill\s*pay|ach\s*(pmt|pymt|debit)|crd|credit\s*card|card\s*(pmt|pymt|pay)|crcardpmt)\b/i;
+
+const CC_ACCOUNT_PAYMENT_RE =
+  /^\s*(online\s+|mobile\s+|automatic\s+|autopay\s+|ach\s+|electronic\s+)?(payment|autopay|pymt|pmt)\b|\b(payment\s*[-–—]?\s*thank\s*you|autopay\s*payment|electronic\s*payment\s*received)\b/i;
+
+const MORTGAGE_EXPLICIT_RE =
+  /\b(mortgage|mortg|mtg|home\s*loan|home\s*mtg|home\s*finance|home\s*lending|home\s*servicing|escrow)\b/i;
+
+const MORTGAGE_SERVICER_RE =
+  /\b(mr\.?\s*cooper|nationstar|rocket\s*m(or)?tg|quicken\s*loans?|loandepot|pennymac|freedom\s*m(or)?tg|shellpoint|newrez|cenlar|caliber\s*home|guild\s*m(or)?tg|flagstar|dovenmuehle|phh\s*m(or)?tg|roundpoint|carrington\s*m(or)?tg|united\s*wholesale|better\s*m(or)?tg|cmg\s*m(or)?tg|lakeview\s*loan|ocwen|select\s*portfolio\s*serv|chase\s*home|wells\s*fargo\s*home|bank\s*of\s*america\s*home|bofa\s*home|us\s*bank\s*home|citimortgage|citi\s*m(or)?tg|first\s*republic\s*(home|m(or)?tg)|pnc\s*m(or)?tg|truist\s*m(or)?tg|citizens\s*one\s*home|navy\s*federal\s*m(or)?tg|provident\s*funding|crosscountry\s*m(or)?tg|movement\s*m(or)?tg|fairway\s*indep|guaranteed\s*rate|arvest\s*central\s*m|fay\s*servicing|sps\s*servicing|bsi\s*financial|servbank|valon\s*m(or)?tg)\b/i;
+
+const HOUSING_BANK_LOAN_RE =
+  /\b(mortgage|mortg|mtg|loan|servicing|servicer|lending|funding|escrow|home\s*(fin|lend|bank|loan)|credit\s*union|cu|chase|wells\s*fargo|bank\s*of\s*america|bofa|first\s*republic|us\s*bank|pnc|citi|truist|flagstar)\b/i;
+
+/**
+ * Determine whether a transaction should be eligible for a Large Charge alert.
+ * Only credit card charges (Credit Cards group) and bank withdrawals (Cash group) qualify;
+ * internal transfers, credit card payments, and mortgage payments are excluded.
+ */
+export function isEligibleForLargeChargeAlert(
+  tx,
+  { accountMap = new Map(), categoryMap = new Map(), creditCardInstitutions = [] } = {}
+) {
+  if (!tx || tx.type !== 'expense' || tx.pending) return false;
+  if (Number(tx.amountCents || 0) >= 0) return false;
+  if (tx.transferPairId) return false;
+
+  const acc = accountMap.get(tx.accountId);
+  if (acc && acc.group !== 'Credit Cards' && acc.group !== 'Cash') {
+    return false;
+  }
+  const isBankAccount = acc?.group === 'Cash';
+  const isCreditCard = acc?.group === 'Credit Cards';
+
+  // Category-level exclusions (transfers, credit card payments, mortgage categories)
+  const catSlug = String(tx.categoryId || '').trim().toLowerCase();
+  const cat = categoryMap.get(tx.categoryId);
+  if (
+    catSlug === 'cc_payment' ||
+    catSlug === 'inv_transfer' ||
+    cat?.defaultType === 'transfer' ||
+    String(cat?.group || '').toLowerCase() === 'transfers'
+  ) {
+    return false;
+  }
+  const catText = `${catSlug} ${cat?.name || ''}`;
+  if (
+    /credit\s*card\s*(pay(ment)?|pmt|pymt|bill)|cc[\s_-]*pay(ment)?|card\s*payment/i.test(catText) ||
+    /\bmortgage\b|\bhome\s*loan\b/i.test(catText)
+  ) {
+    return false;
+  }
+
+  const text = `${tx.merchant || ''} ${tx.rawName || ''} ${tx.notes || ''}`.trim();
+  const lowerText = text.toLowerCase();
+
+  // Exclude credit card payments
+  if (CC_PAYMENT_UNIVERSAL_RE.test(text)) return false;
+  if (isCreditCard && CC_ACCOUNT_PAYMENT_RE.test(text)) return false;
+  if (!isCreditCard) {
+    if (CC_ISSUER_BANK_RE.test(text) && PAYMENT_KEYWORD_RE.test(text)) return false;
+    if (
+      isBankAccount &&
+      creditCardInstitutions.length > 0 &&
+      PAYMENT_KEYWORD_RE.test(text) &&
+      creditCardInstitutions.some((inst) => lowerText.includes(inst))
+    ) {
+      return false;
+    }
+  }
+
+  // Exclude mortgage payments
+  if (MORTGAGE_EXPLICIT_RE.test(text)) return false;
+  if (!isCreditCard && MORTGAGE_SERVICER_RE.test(text)) return false;
+  if (isBankAccount && catSlug === 'housing' && HOUSING_BANK_LOAN_RE.test(text)) return false;
+
+  return true;
+}
+
+function buildLargeChargeFilterContext(accounts, categories = []) {
+  const accountMap = new Map(accounts.map((a) => [a.id, a]));
+  const categoryMap = new Map(categories.map((c) => [c.slug, c]));
+  const instSet = new Set();
+  for (const a of accounts) {
+    if (a.group !== 'Credit Cards') continue;
+    const inst = String(a.institution || '').trim().toLowerCase();
+    if (inst.length >= 4) instSet.add(inst);
+    const name = String(a.name || '').trim().toLowerCase();
+    if (name.length >= 4) instSet.add(name);
+  }
+  return {
+    accountMap,
+    categoryMap,
+    creditCardInstitutions: Array.from(instSet),
+  };
+}
+
 /**
  * Evaluate all 8 selected alerts for one member's personalized preferences.
  * Returns candidate alerts: { type, severity, title, message, actionTab, actionFilter, dedupeKey, shouldEmail }
  */
 function computeCandidateAlertsForMember(
-  { accounts, connections, transactions, snapshots, liveWealth, todayStr, weekKey, isSunday, forceWeekly },
+  { accounts, connections, transactions, categories = [], snapshots, liveWealth, todayStr, weekKey, isSunday, forceWeekly },
   memberPref
 ) {
   const rules = memberPref.rules;
   const candidates = [];
-  const accountMap = new Map(accounts.map((a) => [a.id, a]));
+  const filterCtx = buildLargeChargeFilterContext(accounts, categories);
+  const { accountMap } = filterCtx;
 
   const cutoff14Ms = Date.parse(`${todayStr}T12:00:00Z`) - 14 * 86400000;
   const recentExpenses = transactions.filter((t) => {
@@ -185,18 +290,21 @@ function computeCandidateAlertsForMember(
     return Number.isFinite(ms) && ms >= cutoff14Ms;
   });
 
-  // 1. Large Transaction Alert
+  // 1. Large Charge / Bank Withdrawal Alert (excludes credit card payments, mortgage payments, and transfers)
   if (rules.largeTransaction.enabled) {
     const minCents = rules.largeTransaction.thresholdDollars * 100;
     for (const tx of recentExpenses) {
+      if (!isEligibleForLargeChargeAlert(tx, filterCtx)) continue;
       const absCents = Math.abs(Number(tx.amountCents || 0));
       if (absCents >= minCents) {
-        const accName = accountMap.get(tx.accountId)?.name || 'Account';
+        const acc = accountMap.get(tx.accountId);
+        const accName = acc?.name || 'Account';
+        const isBank = acc?.group === 'Cash';
         candidates.push({
           type: 'largeTransaction',
           severity: absCents >= minCents * 2 ? 'urgent' : 'warning',
-          title: `Large charge: ${fmtUsd(absCents, true)} at ${tx.merchant}`,
-          message: `Posted on ${tx.date} via ${accName} (above your ${fmtUsd(minCents)} threshold).`,
+          title: `${isBank ? 'Large bank withdrawal' : 'Large charge'}: ${fmtUsd(absCents, true)} at ${tx.merchant}`,
+          message: `Posted on ${tx.date} ${isBank ? 'from' : 'on'} ${accName} (above your ${fmtUsd(minCents)} threshold).`,
           actionTab: 'transactions',
           actionFilter: null,
           dedupeKey: `large_tx_${tx.id}`,
@@ -538,12 +646,14 @@ export async function evaluateWorkspaceAlerts(
     sendEmails = true,
   } = {}
 ) {
-  const [wsDoc, accSnap, connSnap, txSnap, snapSnap] = await Promise.all([
+  const [wsDoc, accSnap, connSnap, txSnap, catSnap, snapSnap, existingAlertsSnap] = await Promise.all([
     adminDb.collection('workspaces').doc(ownerId).get(),
     adminDb.collection('accounts').where('ownerId', '==', ownerId).get(),
     adminDb.collection('plaidConnections').where('ownerId', '==', ownerId).get(),
     adminDb.collection('transactions').where('ownerId', '==', ownerId).get(),
+    adminDb.collection('categories').where('ownerId', '==', ownerId).get(),
     adminDb.collection('snapshots').where('ownerId', '==', ownerId).get(),
+    adminDb.collection('alerts').where('ownerId', '==', ownerId).get(),
   ]);
 
   const wsData = wsDoc.exists ? wsDoc.data() : {};
@@ -566,8 +676,40 @@ export async function evaluateWorkspaceAlerts(
   const accounts = accSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
   const connections = connSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
   const transactions = txSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  const categories = catSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
   const snapshots = snapSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
   const liveWealth = computeLiveWealthFromDocs(accSnap.docs);
+
+  const txMap = new Map(transactions.map((t) => [t.id, t]));
+  const filterCtx = buildLargeChargeFilterContext(accounts, categories);
+  const existingAlertIds = new Set(existingAlertsSnap.docs.map((d) => d.id));
+  const recipientsSet = new Set(recipientsToEvaluate);
+
+  // Auto-dismiss existing active largeTransaction alerts whose underlying transaction is now excluded
+  // (e.g., credit card payments, mortgage payments, or transactions reclassified as transfers).
+  const staleLargeAlertRefs = [];
+  for (const docSnap of existingAlertsSnap.docs) {
+    const a = docSnap.data();
+    if (a.dismissed || a.type !== 'largeTransaction') continue;
+    const recip = String(a.recipientEmail || '').trim().toLowerCase();
+    if (!recipientsSet.has(recip)) continue;
+    const dk = String(a.dedupeKey || '');
+    if (!dk.startsWith('large_tx_')) continue;
+    const txId = dk.slice('large_tx_'.length);
+    const tx = txMap.get(txId);
+    if (tx && !isEligibleForLargeChargeAlert(tx, filterCtx)) {
+      staleLargeAlertRefs.push(docSnap.ref);
+    }
+  }
+  if (staleLargeAlertRefs.length > 0) {
+    for (let i = 0; i < staleLargeAlertRefs.length; i += 400) {
+      const batch = adminDb.batch();
+      for (const ref of staleLargeAlertRefs.slice(i, i + 400)) {
+        batch.update(ref, { dismissed: true, read: true });
+      }
+      await batch.commit();
+    }
+  }
 
   const now = new Date();
   const pt = getPacificDateParts(now);
@@ -585,7 +727,7 @@ export async function evaluateWorkspaceAlerts(
     if (!pref.inAppEnabled && !pref.emailEnabled) continue;
 
     const candidates = computeCandidateAlertsForMember(
-      { accounts, connections, transactions, snapshots, liveWealth, todayStr, weekKey, isSunday, forceWeekly },
+      { accounts, connections, transactions, categories, snapshots, liveWealth, todayStr, weekKey, isSunday, forceWeekly },
       pref
     );
     if (candidates.length === 0) continue;
@@ -594,9 +736,8 @@ export async function evaluateWorkspaceAlerts(
 
     for (const c of candidates) {
       const docId = buildAlertDocId(ownerId, email, c.dedupeKey);
+      if (existingAlertIds.has(docId)) continue;
       const ref = adminDb.collection('alerts').doc(docId);
-      const existing = await ref.get();
-      if (existing.exists) continue;
 
       const record = {
         ownerId,
@@ -614,6 +755,7 @@ export async function evaluateWorkspaceAlerts(
         createdAt: nowIso,
       };
       await ref.set(record);
+      existingAlertIds.add(docId);
       createdCount++;
       if (c.shouldEmail) {
         newlyCreatedForEmail.push({ id: docId, ref, ...record });
@@ -639,5 +781,5 @@ export async function evaluateWorkspaceAlerts(
     }
   }
 
-  return { createdCount, emailedCount };
+  return { createdCount, emailedCount, cleanedCount: staleLargeAlertRefs.length };
 }

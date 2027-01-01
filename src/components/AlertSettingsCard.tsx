@@ -31,8 +31,9 @@ interface RuleMeta {
 const ALERT_RULE_ROWS: RuleMeta[] = [
   {
     key: 'largeTransaction',
-    title: 'Large Transaction',
-    description: 'Fires when any single expense exceeds your dollar threshold (transfers excluded).',
+    title: 'Large Charge / Bank Withdrawal',
+    description:
+      'Fires on large credit card charges and bank withdrawals above your threshold (credit card payments, mortgage payments, and transfers excluded).',
     thresholdField: { prop: 'thresholdDollars', prefix: '$', min: 25, max: 1000000, step: 50 },
   },
   {
